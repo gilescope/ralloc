@@ -125,11 +125,11 @@ Tried and dropped:
 | Looking at 8, 16 or 32 spans, not 64 | No clear difference in speed or memory. |
 | Medium slabs of 256 KiB, not 512 | 2 MiB less at peak on `medium`, but about 14% slower. |
 
-*This step also claimed that `vec_grow` was level with jemalloc and that page faults might explain `large`. Step 6 found both wrong.*
+*This step also claimed that `vec_grow` was level with jemalloc and that page faults might explain `large`. Step 6 found the first wrong, and the second at most a fifth of it.*
 
 ## Step 6: a tighter span search, and fewer looks at the clock
 
-A sampling profile of `large` put about a quarter of the time in the search for a free span and 10% in reading the clock. Page faults did not show. The benchmark writes only the first and last byte of each block, so its fault count says how much address space was reused, not where the time goes.
+A sampling profile of `large` put about a quarter of the time in the search for a free span and 10% in reading the clock. The writes to the blocks, where page faults land, make up about a fifth of the gap to yimalloc. The benchmark writes only the first and last byte of each block, so its fault count says how much address space was reused.
 
 - **Span search.** Length, purged and address are packed into one number, and the least wins. The choice is the same.
 - **Clock.** While a sweep was under way, every slow trip read the clock to see if the next step was due: 74,000 reads in 2 million operations of `medium`. It now looks after 1, 2, 4 trips and so on, up to 64, and starts again at 1 when a step was due. A quiet program still gets a step on every trip.
