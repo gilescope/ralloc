@@ -1,0 +1,45 @@
+[package]
+name = "wasm-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+# One allocator per build; none means Rust's default, dlmalloc.
+[features]
+bump = []
+tiny = ["dep:ralloc-tiny"]
+ralloc = ["dep:ralloc"]
+talc = ["dep:talc"]
+lol = ["dep:lol_alloc"]
+wasmalloc = ["dep:wasmalloc"]
+alloc_cat = ["dep:alloc_cat"]
+wee = ["dep:wee_alloc"]
+rlsf = ["dep:rlsf"]
+# Leaves out the timing workloads, to weigh the allocator alone.
+size = []
+
+[dependencies]
+ralloc-tiny = { path = "../../crates/ralloc-tiny", optional = true }
+ralloc = { path = "../../crates/ralloc", optional = true }
+talc = { version = "5", optional = true }
+lol_alloc = { version = "0.4", optional = true }
+wasmalloc = { version = "0.1", optional = true }
+alloc_cat = { version = "1", optional = true }
+wee_alloc = { version = "0.4", optional = true }
+rlsf = { version = "0.2", optional = true }
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.fast]
+inherits = "release"
+opt-level = 3

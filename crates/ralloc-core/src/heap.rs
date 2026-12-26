@@ -184,10 +184,17 @@ pub const LARGE_CACHE_MAX_SLICES: usize = (4 << 20) / SEGMENT_SLICE_SIZE;
 
 /// Generic trips between looks at the clock.
 const TICK: usize = 64;
+/// The same while a sweep is under way.
+const TICK_MID_SWEEP: usize = 1;
 /// Nanoseconds between sweeps, at least.
 const SWEEP_EVERY: u64 = 50_000_000;
 /// One part in this many of the time may go on sweeping.
-const SWEEP_SHARE: u64 = 50;
+const SWEEP_SHARE: u64 = 20;
+/// Nanoseconds a slice of a sweep may take. A slice ends with the page it is on.
+const SLICE_MIN: u64 = 50_000;
+const SLICE_MAX: u64 = 250_000;
+/// Short spans purged between looks at the clock.
+const SHORT_SPANS: usize = 4;
 
 /// The heap.
 // Four flags, and they stay four `bool`s: each is an independent fact read on
@@ -297,6 +304,14 @@ pub struct Heap {
     /// When [`Heap::sweep`] next looks for OS pages to give back, as a
     /// `prim::clock_now` time; 0 before the first look at the clock.
     pub sweep_next: u64,
+    /// When the last slice of a sweep ended.
+    pub sweep_last: u64,
+    /// The bin where the next slice picks up.
+    pub sweep_bin: usize,
+    /// How many of that bin's pages have had their look.
+    pub sweep_skip: usize,
+    /// Generic trips from the last look at the clock to the next.
+    pub tick_every: usize,
     /// Generic trips since the last periodic collect.
     pub generic_trips: usize,
     /// One bit per bin: this heap has carved a page for it
@@ -396,6 +411,10 @@ impl Heap {
             purge_next: 0,
             purge_seen_ms: 0,
             sweep_next: 0,
+            sweep_last: 0,
+            sweep_bin: 1,
+            sweep_skip: 0,
+            tick_every: TICK,
             generic_trips: 0,
             bins_seen: 0,
             queues_live: [0; 8 * LIVE_WORDS],
@@ -924,8 +943,8 @@ impl Heap {
     fn tick(&mut self) {
         let every =
             crate::options::get_clamp(crate::options::GENERIC_COLLECT, 1, 1_000_000) as usize;
-        self.generic_trips += TICK;
-        self.generic_countdown = every.min(TICK);
+        self.generic_trips += self.tick_every;
+        self.tick_every = TICK;
         // SAFETY: owner thread; neither allocates.
         unsafe {
             if self.generic_trips >= every {
@@ -937,38 +956,119 @@ impl Heap {
                 if self.sweep_next == 0 {
                     // A new heap has had nothing for long.
                     self.sweep_next = now + SWEEP_EVERY;
+                    self.sweep_last = now;
                 } else if now >= self.sweep_next {
                     self.sweep(now);
                 }
+                if self.sweep_bin != 1 || self.sweep_skip != 0 {
+                    // Mid-sweep. A quiet program makes few trips, and would
+                    // take many times longer to finish than it has to.
+                    self.tick_every = TICK_MID_SWEEP;
+                }
             }
         }
+        self.tick_every = self.tick_every.min(every);
+        self.generic_countdown = self.tick_every;
     }
 
     /// Give back what this heap has held free since the last sweep: OS pages
     /// inside small pages, free spans, and chunks waiting in the arenas.
     ///
-    /// The next one waits [`SWEEP_EVERY`], or as long as keeps sweeping to
-    /// about 1/[`SWEEP_SHARE`] of the time.
+    /// A sweep runs in slices, since walking a large heap in one go stalled
+    /// whichever allocation it landed on for tens of milliseconds. A slice
+    /// may take 1/[`SWEEP_SHARE`] of the time since the one before, within
+    /// [`SLICE_MIN`] and [`SLICE_MAX`]; a finished sweep rests [`SWEEP_EVERY`].
     ///
     /// # Safety
     /// Owner thread.
     unsafe fn sweep(&mut self, now: u64) {
+        let budget =
+            (now.saturating_sub(self.sweep_last) / SWEEP_SHARE).clamp(SLICE_MIN, SLICE_MAX);
         // SAFETY: forwarded contract; queue members are live pages of this heap.
+        let done = unsafe { self.sweep_slice(now, now + budget) };
+        let end = crate::prim::clock_now();
+        self.sweep_last = end;
+        self.sweep_next = end
+            + if done {
+                self.sweep_bin = 1;
+                SWEEP_EVERY
+            } else {
+                end.saturating_sub(now) * SWEEP_SHARE
+            };
+    }
+
+    /// One slice of [`Heap::sweep`], until about `until`: whether it got to
+    /// the end.
+    ///
+    /// # Safety
+    /// Owner thread.
+    unsafe fn sweep_slice(&mut self, now: u64, until: u64) -> bool {
+        let decommits = crate::options::is_enabled(5);
+        // SAFETY: per contract.
         unsafe {
-            self.punch_holes(false);
+            if crate::os::page_size() == 4096 {
+                while self.sweep_bin <= MAX_NORMAL_BIN {
+                    // The queue may have changed since the last slice. Then
+                    // some pages are looked at twice or not at all this time.
+                    let mut p = self.pages[self.sweep_bin].first;
+                    for _ in 0..self.sweep_skip {
+                        if p.is_null() {
+                            break;
+                        }
+                        p = (*p).next;
+                    }
+                    while !p.is_null() {
+                        self.sweep_skip += 1;
+                        if self.punch_page(p, false, decommits)
+                            && crate::prim::clock_now() >= until
+                        {
+                            return false;
+                        }
+                        p = (*p).next;
+                    }
+                    self.sweep_skip = 0;
+                    self.sweep_bin += 1;
+                }
+            }
             if self.purge_next != 0 {
                 self.purge_tick();
             }
             let mut s = self.segments;
             while !s.is_null() {
-                self.stats.purges +=
-                    segment::purge_short_spans(s, now, (SWEEP_EVERY / 1_000_000) as u32) as u64;
+                let n =
+                    segment::purge_short_spans(s, now, (SWEEP_EVERY / 1_000_000) as u32, SHORT_SPANS);
+                self.stats.purges += n as u64;
+                if n == SHORT_SPANS && crate::prim::clock_now() >= until {
+                    return false;
+                }
                 s = (*s).next;
             }
             self.stats.purges += crate::arena::purge_due(false) as u64;
         }
-        let end = crate::prim::clock_now();
-        self.sweep_next = end + SWEEP_EVERY.max(end.saturating_sub(now) * SWEEP_SHARE);
+        true
+    }
+
+    /// [`crate::page::page_punch_holes`] on `p` if it could have an OS page to
+    /// give: a small page with that much free besides its holes. Whether it
+    /// looked.
+    ///
+    /// # Safety
+    /// Owner thread; `p` is a live page of this heap, and OS pages are 4 KiB.
+    unsafe fn punch_page(&mut self, p: *mut Page, force: bool, decommits: bool) -> bool {
+        // SAFETY: per contract.
+        unsafe {
+            let bsize = (*p).block_size;
+            if (*p).slice_count != 1 || bsize >= 2 * 4096 {
+                return false;
+            }
+            page_collect(p);
+            let free = ((*p).capacity - (*p).used) as usize * bsize;
+            if free < 4096 * (1 + (*p).holes.count_ones() as usize) {
+                return false;
+            }
+            self.stats.purges += crate::page::page_punch_holes(p, force, decommits) as u64;
+            true
+        }
     }
 
     /// [`crate::page::page_punch_holes`] over every small page that could have
@@ -986,15 +1086,7 @@ impl Heap {
             for bin in 1..=MAX_NORMAL_BIN {
                 let mut p = self.pages[bin].first;
                 while !p.is_null() {
-                    let bsize = (*p).block_size;
-                    if (*p).slice_count == 1 && bsize < 2 * 4096 {
-                        page_collect(p);
-                        let free = ((*p).capacity - (*p).used) as usize * bsize;
-                        if free >= 4096 * (1 + (*p).holes.count_ones() as usize) {
-                            self.stats.purges +=
-                                crate::page::page_punch_holes(p, force, decommits) as u64;
-                        }
-                    }
+                    self.punch_page(p, force, decommits);
                     p = (*p).next;
                 }
             }

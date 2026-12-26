@@ -3,11 +3,12 @@
 
 usage: run.py [reps] [allocator,...] [workload,...]
 """
+import signal; signal.signal(signal.SIGPIPE, signal.SIG_DFL)
 import json, os, statistics as st, subprocess, sys, math
 HERE = os.path.dirname(os.path.abspath(__file__))
 SPEED = "churn slots_hot slots_cold medium large burst vec_grow realloc_big app prodcons larson threads".split()
 MEM = "rss_all rss_idle rss_sparse".split()
-ORDER = "jemalloc mimalloc snmalloc system rimalloc yimalloc rusty psrusty allox rsn rmi sefer ralloc".split()
+ORDER = "jemalloc mimalloc snmalloc system rimalloc yimalloc rusty psrusty allox rsn rmi sefer step1 ralloc".split()
 reps = int(sys.argv[1]) if len(sys.argv) > 1 else 5
 allocs = sys.argv[2].split(",") if len(sys.argv) > 2 else [a for a in ORDER if os.path.exists(f"{HERE}/bin/{a}")]
 loads = sys.argv[3].split(",") if len(sys.argv) > 3 else SPEED + MEM

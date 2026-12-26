@@ -1119,6 +1119,13 @@ unsafe fn page_collect_impl<const SET_FLAG: bool>(page: *mut Page, flag: usize) 
         if (*page).free.is_null() {
             (*page).free = (*page).local_free;
             (*page).local_free = ptr::null_mut();
+            if ADDRESS_ORDER
+                && (*page).slice_count == 1
+                && ((*page).capacity - (*page).used) * SORT_SHARE >= (*page).capacity
+                && !(*page).free.is_null()
+            {
+                page_sort_free(page);
+            }
             if !(*page).free.is_null() {
                 // Recycled blocks are not zero.
                 (*page).free_is_zero = false;
@@ -1760,6 +1767,53 @@ pub unsafe fn page_purge_free_slots(
 pub unsafe fn page_can_grow(page: *const Page) -> bool {
     // SAFETY: per contract.
     unsafe { (*page).capacity < u32::from((*page).reserved) || (*page).holes != 0 }
+}
+
+/// Whether a small page's freed blocks are handed out again in address order.
+pub const ADDRESS_ORDER: bool = !cfg!(feature = "secure") && !cfg!(ra_small_profile);
+
+/// Sort only when at least one block in this many is free. In a fuller page
+/// few free blocks have a free neighbour, so there is no run to restore, and
+/// the page is soon back for another sort.
+const SORT_SHARE: u32 = 4;
+
+/// Put `free` in address order. Blocks come back in the order the program
+/// freed them, which on a worked heap is close to random, and what it
+/// allocates next is laid out in that order: a structure built in one go ends
+/// up shuffled over the page, and every later walk over it pays.
+///
+/// # Safety
+/// `page` is a live one-slice page owned by the calling thread.
+#[inline(never)]
+unsafe fn page_sort_free(page: *mut Page) {
+    // SAFETY: every block on the list starts at a multiple of `block_size`
+    // inside the slice, so at a distinct multiple of its lowest set bit, and
+    // each bit set below is one of those blocks.
+    unsafe {
+        let area = (*page).area;
+        let shift = (*page).block_size.trailing_zeros();
+        let mut map = [0u64; crate::types::SEGMENT_SLICE_SIZE / 8 / 64];
+        let last = map.len() - 1;
+        let mut b = (*page).free;
+        while !b.is_null() {
+            let g = (b.addr() - area.addr()) >> shift;
+            map[(g / 64) & last] |= 1 << (g % 64);
+            b = block_next(page, b);
+        }
+        let words = ((crate::types::SEGMENT_SLICE_SIZE >> shift) / 64).max(1);
+        let mut link = &raw mut (*page).free;
+        for (w, &bits) in map[..words.min(last + 1)].iter().enumerate() {
+            let mut bits = bits;
+            while bits != 0 {
+                let g = w * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let b = area.add(g << shift).cast::<Block>();
+                *link = b;
+                link = (&raw mut (*b).next).cast();
+            }
+        }
+        *link = ptr::null_mut();
+    }
 }
 
 /// The OS page size that [`page_punch_holes`] works in: 16 to a slice, which

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/ralloc-core", "crates/ralloc"]
+members = ["crates/ralloc-core", "crates/ralloc", "crates/ralloc-tiny"]
 exclude = ["bench"]
 resolver = "3"
 

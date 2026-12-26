@@ -271,7 +271,8 @@ fn memory(name: &str) {
         }
     }
     let freed = rss_kib();
-    let end = Instant::now() + Duration::from_millis(1500);
+    let wait = std::env::args().nth(2).map_or(1500, |ms| ms.parse().unwrap());
+    let end = Instant::now() + Duration::from_millis(wait);
     while Instant::now() < end {
         if name == "rss_idle" {
             std::thread::sleep(end - Instant::now());
@@ -285,8 +286,163 @@ fn memory(name: &str) {
     println!("{} {} {} {} {}", base, live, freed, rss_kib(), kept);
 }
 
+/// Locality: what the allocator's placement costs the program afterwards.
+///
+/// Prints `walk_ns build_ns same_page near far_pages`: CPU time per node to walk the structure and to
+/// build it, the percentage of steps that stay on one 4 KiB page, the percentage that move 1 to 256
+/// bytes forward (what a prefetcher follows), and distinct pages touched per 1000 nodes.
+fn locality(name: &str) {
+    const N: usize = 400_000;
+    let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+    // Age the heap: churn a mixed population, then free most of it in random order.
+    let mut old: Vec<Option<Block>> = Vec::new();
+    // `_aged` mixes all small sizes, so few gaps fit the nodes; `_frag` is mostly gaps that do.
+    let (lo, hi) = if name.ends_with("_frag") { (5, 6) } else { (4, 10) };
+    if !name.ends_with("_fresh") {
+        old = (0..600_000).map(|_| Some(Block::new(rng.size(lo, hi)))).collect();
+        for _ in 0..2_000_000 {
+            let i = rng.below(old.len());
+            old[i] = None;
+            old[i] = Some(Block::new(rng.size(lo, hi)));
+        }
+        for i in 0..old.len() {
+            let j = rng.below(old.len());
+            old.swap(i, j);
+        }
+        for b in &mut old {
+            if rng.below(10) < 7 {
+                *b = None;
+            }
+        }
+    }
+    let mut steps: Vec<usize> = Vec::with_capacity(4 * N);
+    let start = cpu_ns();
+    let (walk, build);
+    if name.starts_with("loc_list") {
+        struct Node {
+            next: Option<Box<Node>>,
+            v: [u64; 5],
+        }
+        let mut head = None;
+        for i in 0..N {
+            head = Some(Box::new(Node { next: head, v: [i as u64; 5] }));
+        }
+        build = cpu_ns() - start;
+        let t = cpu_ns();
+        for _ in 0..20 {
+            let (mut sum, mut p) = (0u64, &head);
+            while let Some(n) = p {
+                sum = sum.wrapping_add(n.v[4]);
+                p = &n.next;
+            }
+            black_box(sum);
+        }
+        walk = (cpu_ns() - t) / 20;
+        let mut p = &head;
+        while let Some(n) = p {
+            steps.push(&raw const **n as usize);
+            p = &n.next;
+        }
+        steps.reverse();
+        // Dropped by hand: the recursive drop would overflow the stack.
+        while let Some(mut n) = head {
+            head = n.next.take();
+        }
+    } else if name.starts_with("loc_record") {
+        // A record of three boxes of different sizes, used together.
+        struct Rec {
+            key: Box<[u8]>,
+            body: Box<[u64; 12]>,
+            tag: Box<u64>,
+        }
+        let recs: Vec<Rec> = (0..N / 2)
+            .map(|i| Rec {
+                key: vec![i as u8; 20 + i % 12].into(),
+                body: Box::new([i as u64; 12]),
+                tag: Box::new(i as u64),
+            })
+            .collect();
+        build = cpu_ns() - start;
+        let t = cpu_ns();
+        for _ in 0..20 {
+            let mut sum = 0u64;
+            for r in &recs {
+                sum = sum.wrapping_add(r.key[0] as u64 + r.body[3] + *r.tag);
+            }
+            black_box(sum);
+        }
+        walk = (cpu_ns() - t) / 20;
+        for r in &recs {
+            steps.extend([r.key.as_ptr() as usize, r.body.as_ptr() as usize, &raw const *r.tag as usize]);
+        }
+    } else {
+        let mut map = BTreeMap::new();
+        for _ in 0..N {
+            map.insert(rng.next(), rng.next());
+        }
+        build = cpu_ns() - start;
+        let t = cpu_ns();
+        for _ in 0..20 {
+            black_box(map.values().fold(0u64, |a, b| a.wrapping_add(*b)));
+        }
+        walk = (cpu_ns() - t) / 20;
+        steps.extend(map.keys().map(|k| k as *const u64 as usize));
+    }
+    let pairs = (steps.len() - 1) as f64;
+    let share = |f: &dyn Fn(usize, usize) -> bool| {
+        100.0 * steps.windows(2).filter(|w| f(w[0], w[1])).count() as f64 / pairs
+    };
+    let same = share(&|a, b| a >> 12 == b >> 12);
+    let near = share(&|a, b| b > a && b - a <= 256);
+    let mut pages: Vec<usize> = steps.iter().map(|a| a >> 12).collect();
+    pages.sort_unstable();
+    pages.dedup();
+    let n = steps.len() as f64;
+    println!(
+        "{:.3} {:.3} {same:.1} {near:.1} {:.1}",
+        walk as f64 / n,
+        build as f64 / n,
+        1000.0 * pages.len() as f64 / n
+    );
+    black_box(&old);
+}
+
+/// Worst pauses of one alloc-and-free pair, in microseconds of thread CPU time, over a sparse heap:
+/// `max p99.99`.
+fn pauses() {
+    let mut rng = Rng(7);
+    let mut v: Vec<Option<Block>> = (0..1_000_000).map(|_| Some(Block::new(rng.size(4, 8)))).collect();
+    for b in &mut v {
+        if rng.below(10) < 6 {
+            *b = None;
+        }
+    }
+    let now = || unsafe {
+        let mut t: libc::timespec = std::mem::zeroed();
+        libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t);
+        t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
+    };
+    let mut took: Vec<u32> = Vec::with_capacity(4_000_000);
+    for _ in 0..4_000_000 {
+        let (i, size) = (rng.below(v.len()), rng.size(4, 8));
+        let t = now();
+        v[i] = None;
+        v[i] = Some(Block::new(size));
+        took.push((now() - t) as u32);
+    }
+    took.sort_unstable();
+    let us = |i: usize| took[i] as f64 / 1000.0;
+    println!("{:.1} {:.1}", us(took.len() - 1), us(took.len() - took.len() / 10_000));
+}
+
 fn main() {
     let name = std::env::args().nth(1).expect("workload");
+    if name == "pauses" {
+        return pauses();
+    }
+    if name.starts_with("loc") {
+        return locality(&name);
+    }
     if name.starts_with("rss") {
         return memory(&name);
     }

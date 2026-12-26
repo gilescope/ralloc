@@ -1914,11 +1914,16 @@ unsafe fn purge_candidates(seg: *mut Segment, now: Option<u64>) -> usize {
 /// others. Scheduling them as they are freed would purge the pages that a size
 /// class retires and takes straight back; staying free from one sweep to the
 /// next is what tells the rest apart. In a sparse heap they are many: each
-/// empty page between two live ones.
+/// empty page between two live ones. Stops after `limit`.
 ///
 /// # Safety
 /// As [`purge_free_spans`].
-pub unsafe fn purge_short_spans(seg: *mut Segment, now: u64, min_age_ms: u32) -> usize {
+pub unsafe fn purge_short_spans(
+    seg: *mut Segment,
+    now: u64,
+    min_age_ms: u32,
+    limit: usize,
+) -> usize {
     // SAFETY: caller contract; free spans hold no live blocks, and `capacity`
     // of a free span is its stamp (`now_ms`), 0 since it was freed.
     unsafe {
@@ -1926,7 +1931,7 @@ pub unsafe fn purge_short_spans(seg: *mut Segment, now: u64, min_age_ms: u32) ->
         let now = now_ms(now).max(1);
         let mut n = 0;
         let mut s = (*seg).free_spans;
-        while !s.is_null() {
+        while !s.is_null() && n < limit {
             let len = (*s).slice_count as usize;
             if (!(*s).purged || (*s).partly) && len > 0 && len < PURGE_MIN_SLICES {
                 if (*s).capacity == 0 {

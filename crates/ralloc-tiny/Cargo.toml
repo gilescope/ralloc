@@ -1,0 +1,12 @@
+[package]
+name = "ralloc-tiny"
+description = "ralloc for WebAssembly: a global allocator in under a kilobyte of code."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
