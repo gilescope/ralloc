@@ -85,6 +85,11 @@ pub struct Arena {
     /// How much of each pending chunk [`purge_step`] has given back. Written
     /// only by the holder of the chunk's `used` bit.
     purged_to: [AtomicU32; MAX_CHUNKS],
+    /// How far into the chunk its last tenant got, in bytes, if it said so
+    /// ([`chunk_note_used`]); 0 if not. For the next release to take.
+    used_to: [AtomicU32; MAX_CHUNKS],
+    /// Where the memory that a pending chunk may have resident ends.
+    pending_to: [AtomicU32; MAX_CHUNKS],
     /// Wrapping milliseconds at which the earliest pending chunk falls due; 0
     /// when none is pending.
     purge_due_ms: AtomicU32,
@@ -1053,7 +1058,18 @@ fn chunk_release_ex(
             for j in start..end {
                 (*a).freed_ms[j].store(now, Ordering::Relaxed);
                 (*a).purged_to[j].store(0, Ordering::Relaxed);
-                (*a).purge_pending[j / WORD_BITS].fetch_or(1 << (j % WORD_BITS), Ordering::AcqRel);
+                let to = match (*a).used_to[j].swap(0, Ordering::Relaxed) {
+                    0 => SEGMENT_SIZE as u32,
+                    to => to,
+                };
+                let m: BitWord = 1 << (j % WORD_BITS);
+                // Still pending from an earlier tenant, whose memory may be
+                // there yet.
+                if (*a).purge_pending[j / WORD_BITS].fetch_or(m, Ordering::AcqRel) & m != 0 {
+                    (*a).pending_to[j].fetch_max(to, Ordering::Relaxed);
+                } else {
+                    (*a).pending_to[j].store(to, Ordering::Relaxed);
+                }
             }
             Some(now.wrapping_add(delay_ms()))
         } else {
@@ -1074,19 +1090,30 @@ fn chunk_release_ex(
     true
 }
 
-/// Freed chunks that may stay resident until their time comes.
-const RESIDENT_CHUNKS: u32 = 1;
+/// Bytes in freed chunks that may stay resident until their time comes.
+const RESIDENT: usize = SEGMENT_SIZE;
+
+/// The tenant of the chunk at `p` is about to release it, and never got past
+/// its first `bytes` bytes.
+pub fn chunk_note_used(p: *mut u8, bytes: usize) {
+    if let Some((a, offset, _)) = find_arena(p.addr()) {
+        let j = offset / SEGMENT_SIZE;
+        // SAFETY: arena descriptors are live for the process, and the chunk
+        // is the caller's.
+        unsafe { (*a).used_to[j].store(bytes as u32, Ordering::Relaxed) };
+    }
+}
 
 /// Bytes given back at a time.
 const PURGE_STEP: usize = 64 << 10;
 
 /// Give back one [`PURGE_STEP`] of a chunk that has waited its time, or of any
-/// waiting chunk if more than [`RESIDENT_CHUNKS`] are: a program that freed a
+/// waiting chunk if more than [`RESIDENT`] bytes are: a program that freed a
 /// lot and then goes quiet would otherwise keep it all. Whether there was one.
 pub fn purge_step() -> bool {
     let count = ARENA_COUNT.load(Ordering::Acquire).min(MAX_ARENAS);
     let mut found = None;
-    let mut waiting = 0;
+    let mut waiting = 0usize;
     let mut now = 0;
     for arena in &ARENAS[..count] {
         let a = arena.load(Ordering::Acquire);
@@ -1101,11 +1128,13 @@ pub fn purge_step() -> bool {
                 while pend != 0 {
                     let j = w * WORD_BITS + pend.trailing_zeros() as usize;
                     pend &= pend - 1;
-                    waiting += 1;
+                    let from = (*a).purged_to[j].load(Ordering::Relaxed);
+                    let to = (*a).pending_to[j].load(Ordering::Relaxed);
+                    waiting += to.saturating_sub(from) as usize;
                     if now == 0 {
                         now = now_ms();
                     }
-                    let begun = (*a).purged_to[j].load(Ordering::Relaxed) != 0;
+                    let begun = from != 0;
                     let due =
                         now.wrapping_sub((*a).freed_ms[j].load(Ordering::Relaxed)) >= delay_ms();
                     if found.is_none() || begun || due {
@@ -1118,7 +1147,7 @@ pub fn purge_step() -> bool {
     let Some((a, j, due)) = found else {
         return false;
     };
-    if !due && waiting <= RESIDENT_CHUNKS {
+    if !due && waiting <= RESIDENT {
         return false;
     }
     let (w, m): (usize, BitWord) = (j / WORD_BITS, 1 << (j % WORD_BITS));
@@ -1139,7 +1168,7 @@ pub fn purge_step() -> bool {
                 PURGE_STEP
             };
             let ok = os::purge((*a).base.add(j * SEGMENT_SIZE + from), step, decommits).is_ok();
-            if from + step < SEGMENT_SIZE {
+            if from + step < (*a).pending_to[j].load(Ordering::Relaxed) as usize {
                 (*a).purged_to[j].store((from + step) as u32, Ordering::Relaxed);
             } else {
                 if ok && decommits {

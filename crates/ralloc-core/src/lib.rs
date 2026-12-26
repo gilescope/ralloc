@@ -279,7 +279,12 @@ pub(crate) const SHARED_LIGHT: bool = !ONE_THREAD;
 /// runtime gate (`guarded_rate`) could not remove them: it is a field, and a
 /// linker cannot prove a field is zero. Every consumer folds on this constant
 /// instead (`docs/plans/finished/firmware-code-size.md`, lever 3).
-pub(crate) const GUARD_PAGES: bool = cfg!(any(unix, windows, miri));
+///
+/// Guarded objects are part of the hardened build, so a plain one leaves them
+/// out too, and with them the random generator that picks what to guard. The
+/// setters do nothing there.
+pub(crate) const GUARD_PAGES: bool =
+    cfg!(any(unix, windows, miri)) && cfg!(any(test, feature = "secure", feature = "debug_checks"));
 
 /// `true` where committing, purging and protecting memory are real OS calls
 /// (`prim::unix`, `prim::windows`, and miri's mock, which tests the same

@@ -69,6 +69,8 @@ fn free_list_survives_heavy_churn() {
     }
 }
 
+// Guard pages are left out of plain builds (`GUARD_PAGES`).
+#[cfg(any(feature = "secure", feature = "debug_checks"))]
 #[test]
 #[cfg(not(miri))] // guard pages need real OS protection
 fn guarded_objects_are_protected() {

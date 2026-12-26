@@ -194,6 +194,9 @@ const SWEEP_CREDIT: u64 = 20_000_000;
 const STEP: u64 = 6_000;
 /// The same in a program that makes few calls.
 const STEP_QUIET: u64 = 40_000;
+/// Nanoseconds that frees go without looking for memory to give back, once
+/// there was none.
+const PAY_REST: u64 = 1_000_000;
 /// Purges in one step, at most.
 const STEPS: usize = 16;
 
@@ -302,6 +305,8 @@ pub struct Heap {
     /// When [`Heap::sweep`] next looks for OS pages to give back, as a
     /// `prim::clock_now` time; 0 before the first look at the clock.
     pub sweep_next: u64,
+    /// When [`Heap::pay_back`] looks again, after it found nothing.
+    pub pay_next: u64,
     /// How long the step under way may take.
     pub sweep_step: u64,
     /// Whether a sweep is under way.
@@ -410,6 +415,7 @@ impl Heap {
             no_reclaim: false,
             purge_next: 0,
             sweep_next: 0,
+            pay_next: 0,
             sweep_step: STEP,
             sweeping: false,
             sweep_bin: 1,
@@ -1628,8 +1634,14 @@ impl Heap {
             #[cfg(ra_shared_light_heap)]
             crate::shared_light::stamp_if_shared(self, seg);
             self.stats.segments += 1;
-            (*seg).next = self.segments;
-            self.segments = seg;
+            // Last, so that older segments are filled first and the newest are
+            // the ones that empty out and can be released.
+            let mut link = &raw mut self.segments;
+            while !(*link).is_null() {
+                link = &raw mut (**link).next;
+            }
+            (*seg).next = ptr::null_mut();
+            *link = seg;
             let (p, fresh) = carve(seg, slices, lazy);
             debug_assert!(!p.is_null());
             Some((p, fresh))
@@ -2345,7 +2357,15 @@ impl Heap {
                 }
                 // Chunks returned to their arena pending (emptied segments,
                 // freed huge blocks).
-                self.stats.purges += crate::arena::purge_due(force) as u64;
+                if self.exiting {
+                    // Another thread is likely to want it next. Only what is
+                    // due, or past the budget, goes back.
+                    while crate::arena::purge_step() {
+                        self.stats.purges += 1;
+                    }
+                } else {
+                    self.stats.purges += crate::arena::purge_due(force) as u64;
+                }
             }
         }
     }
@@ -2845,9 +2865,15 @@ impl Heap {
             && !self.exiting
             && (self.purge_next != 0 || crate::arena::purge_waiting())
         {
+            let now = crate::prim::clock_now();
+            if now < self.pay_next {
+                return;
+            }
             self.sweep_step = STEP;
             // SAFETY: per contract.
-            unsafe { self.give_back(crate::prim::clock_now()) };
+            if !unsafe { self.give_back(now) } {
+                self.pay_next = now + PAY_REST;
+            }
         }
     }
 

@@ -794,6 +794,17 @@ pub unsafe fn segment_free(seg: *mut Segment) -> Result<(), PrimError> {
     // and a segment claimed again inside the window refaults nothing. Under
     // `0` its spans were purged as they were freed; under `< 0` nothing is.
     let pending = crate::OS_PAGES && crate::options::get(15) > 0;
+    if pending {
+        // SAFETY: seg is live per the contract; reading its header.
+        let used = unsafe {
+            if (*seg).total_size == SEGMENT_SIZE {
+                (*seg).next_free_slice as usize * SEGMENT_SLICE_SIZE
+            } else {
+                SEGMENT_SIZE
+            }
+        };
+        crate::arena::chunk_note_used(seg.cast(), used.clamp(SEGMENT_SLICE_SIZE, SEGMENT_SIZE));
+    }
     if LAZY_COMMIT {
         // Nothing to restore: guard pages live only in Huge segments, and
         // purged or never-committed slices are recorded on the chunk instead
@@ -1215,14 +1226,14 @@ pub unsafe fn span_alloc_first(
 /// between its live pages, and under a delay only those that stay free are
 /// purged. One slice stays exempt: it is every small page a size class
 /// retires and takes back.
-/// Slices given back at a time, so that no call pays for much at once.
-const PURGE_STEP: usize = 1;
-
 const PURGE_MIN_SLICES: usize = if crate::types::MEDIUM_PAGE_SLICES > 2 {
     2
 } else {
     crate::types::MEDIUM_PAGE_SLICES
 };
+
+/// Slices given back at a time, so that no call pays for much at once.
+const PURGE_STEP: usize = 1;
 
 /// Whether memory this platform has decommitted reads as zero once it is
 /// committed again: Linux `MADV_DONTNEED` on private anonymous memory, the
@@ -1240,6 +1251,39 @@ const fn purge_zeroes(decommits: bool) -> bool {
 /// What [`Page::lazy_end`] holds on a short LARGE span: only that it is
 /// short. Its committed extent is its `block_size`.
 const LAZY_LARGE: u8 = u8::MAX;
+
+/// Free spans that [`best_span`] compares, at most.
+const SPAN_LOOKS: usize = 64;
+
+/// The free span to carve `slices` from, or null: the shortest that has them,
+/// of those a resident one, of those the lowest. Taking the first in the list,
+/// which is in the order they were freed, broke up long spans while short ones
+/// lay by, and faulted in purged memory with resident memory to hand.
+///
+/// # Safety
+/// `seg` is a live Normal segment under its owner.
+unsafe fn best_span(seg: *mut Segment, slices: usize) -> *mut Page {
+    // SAFETY: caller contract; the list holds free spans of `seg`.
+    unsafe {
+        let mut best: *mut Page = ptr::null_mut();
+        let mut best_key = (usize::MAX, usize::MAX);
+        let mut left = SPAN_LOOKS;
+        let mut s = (*seg).free_spans;
+        while !s.is_null() && (left != 0 || best.is_null()) {
+            let len = (*s).slice_count as usize;
+            if len >= slices {
+                let key = (len * 2 + usize::from((*s).purged && !(*s).partly), s.addr());
+                if key < best_key {
+                    best = s;
+                    best_key = key;
+                }
+            }
+            left = left.saturating_sub(1);
+            s = (*s).next;
+        }
+        best
+    }
+}
 
 /// The body of [`span_alloc`] and [`span_alloc_first`]: `lazy_bytes` is the
 /// latter's `first`, or 0 for a span committed whole.
@@ -1268,7 +1312,7 @@ unsafe fn span_alloc_impl(
         // First fit over reclaimed spans: recycled memory, not zero, unless
         // it was purged by a decommit and nothing has written it since
         // (`free_is_zero` on a free span's slot, set where it is purged).
-        let mut s = (*seg).free_spans;
+        let mut s = best_span(seg, slices);
         while !s.is_null() {
             let len = (*s).slice_count as usize;
             if len >= slices {
@@ -2982,6 +3026,42 @@ mod purge_delay_tests {
             assert_eq!(purge_scheduled(seg, None), 1, "a forced pass waited");
             assert!((*seg).pages[idx].purged);
             release(seg, pins);
+        }
+    }
+
+    /// A carve takes the shortest span that will do, of equals a resident one,
+    /// and of those the lowest, whatever order they were freed in.
+    #[test]
+    fn a_carve_takes_the_span_that_fits_best() {
+        let _g = crate::arena::adopt_tests::lock();
+        crate::options::set(15, -1);
+        // SAFETY: a segment of our own exclusive arena, this thread only;
+        // every span is freed once and the segment freed empty.
+        unsafe {
+            let seg = segment_alloc(arena()).expect("segment");
+            let lens = [1, 6, 1, 3, 1, 3, 1, 3, 1];
+            if lens.iter().sum::<usize>() + HEADER_SLICES > SLICES_PER_SEGMENT {
+                return; // a small geometry
+            }
+            let spans = lens.map(|n| {
+                let (pg, _) = span_alloc(seg, n);
+                assert!(!pg.is_null());
+                (*pg).block_size = SEGMENT_SLICE_SIZE;
+                pg
+            });
+            for k in [3, 7, 5, 1] {
+                span_free(seg, spans[k]);
+            }
+            (*spans[3]).purged = true;
+            for (want, slices) in [(5, 3), (7, 3), (3, 3), (1, 4)] {
+                let (pg, _) = span_alloc(seg, slices);
+                assert_eq!(pg, spans[want], "for {slices} slices");
+                (*pg).block_size = SEGMENT_SLICE_SIZE;
+            }
+            for k in [0, 1, 2, 3, 4, 5, 6, 7, 8] {
+                span_free(seg, spans[k]);
+            }
+            segment_free(seg).expect("free");
         }
     }
 

@@ -87,6 +87,27 @@ The worst cases are shared by all of them and vary from run to run, so they are 
 
 **Speed** is level with the base within noise (core 0.77 against 0.75; the spread that day was 30%). `vec_grow` was 23% slower than jemalloc in that run for both, and 5% faster in this morning's.
 
+## Step 4: reuse warm memory, and less code
+
+- **Old segments fill first.** New 32 MiB segments went to the front of the search order, so the newest memory was used and older segments never drained. They now go last.
+- **Best-fit spans.** A slab took the first free span that was long enough, in the order they were freed. It now takes the shortest that fits, then a resident one, then the lowest, over at most 64.
+- **Freed chunks are counted in bytes.** A chunk records how far into it memory was used. An exiting thread used to have 32 MiB purged for the few hundred KiB it had touched, and the next thread faulted them in again.
+- **Guard sampling and its random generator** are left out of plain builds.
+
+Best CPU nanoseconds per operation, median peak MiB, median page faults (`bench/peaks.py`):
+
+| | step 3 | step 4 | yimalloc |
+|---|---|---|---|
+| `threads` | 75.7 / 3.1 / 138,815 | **48.3** / 3.1 / **432** | 73.2 / 3.1 / 418 |
+| `burst` | 27.4 / 65.8 / 7,114 | **20.9 / 35.8 / 3,789** | 64.5 / 35.9 / 7,978 |
+| `large` | 330.5 / 39.7 / 9,633 | **268.8 / 35.6 / 8,565** | 147.1 / 25.1 / 6,206 |
+| `app` | 300.2 / 14.2 / 3,441 | **263.0 / 10.8 / 1,371** | 280.9 / 9.8 / 1,875 |
+| `medium` | 51.2 / 27.2 / 10,852 | **48.2 / 22.7 / 9,499** | 50.6 / 11.9 / 2,696 |
+
+Across the suite: 0.71x jemalloc's CPU time (core), against 0.75 for step 3, 0.80 yimalloc, 0.81 rimalloc and 0.87 mimalloc in the same run. `vec_grow` is the one load clearly behind jemalloc (1.24).
+
+Allocator machine code in a native release binary: 51.4 KB before, 48.1 KB after.
+
 ## `z`: small code for WebAssembly
 
 `ralloc` with the `z` feature is a separate small allocator, `ralloc-tiny`, under the same `Ralloc` name. The general one is unchanged by it. It needs no block headers, because Rust passes sizes back on free.
@@ -108,8 +129,10 @@ Bytes added to a module over an allocator that never frees (`opt-level = "z"`, `
 
 ## Next
 
-1. **Idle processes.** Needs a background thread, which is a decision for Giles.
-2. **A real machine:** 8 or more cores, `perf`, and hugepages. Giving back 4 KiB pages may break up huge pages; untested here.
-3. **Which slab to allocate from.** Google's fullest-first choice saved 1.4% of memory fleet-wide at no speed cost.
-4. **Miri and loom** on steps 1 to 3, then the first proofs. `ralloc-tiny` is about 200 lines and would be a good first target for Verus.
-5. **Large blocks in `z`.**
+1. **`vec_grow`**: 24% behind jemalloc.
+2. **`large` and `medium`**: yimalloc is 1.8x faster on the first and uses half the memory on both.
+3. **Less code.** 48 KB of machine code, and 14,500 lines of source to verify. Look for whole features a Rust-only allocator can drop.
+4. **`larson`**: 16 MiB at peak against yimalloc's 6.
+5. **Idle processes.** Needs a background thread, which is a decision for Giles.
+6. **A real machine:** 8 or more cores, `perf`, and hugepages. Giving back 4 KiB pages may break up huge pages; untested here.
+7. **Miri and loom**, then the first proofs. `ralloc-tiny` is about 200 lines and would be a good first target for Verus.
