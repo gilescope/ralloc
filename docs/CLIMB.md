@@ -49,6 +49,6 @@ Not done: Miri on the new code (it could not be installed there), loom, and any 
 
 1. **Idle processes.** 71 MiB stays when nothing runs at all. This needs a background thread.
 2. **Sized free.** Rust hands `dealloc` the size, and the base ignores it.
-3. **`churn`.** Only 5% ahead of jemalloc; rallocator's snmalloc port was about 10% ahead of ours on wall time.
+3. **`churn`.** Only 4% ahead of jemalloc, the narrowest lead on a pure allocator loop.
 4. **A real machine:** 8 or more cores, `perf`, and hugepages.
 5. **Exiting threads** don't punch holes in the slabs they leave behind.

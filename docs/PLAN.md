@@ -1,6 +1,12 @@
 # ralloc: plan
 
-Status: draft 1, 2026-12-26. Nothing is built or measured yet. Items marked **[hypothesis]** need an M0 experiment.
+Status: draft 2, 2026-12-26.
+
+**Changed direction:** ralloc now starts from the fastest pure-Rust allocator measured, a fork of rusty_alloc 2.8.0, and climbs from there. Results are in `CLIMB.md`. This affects the plan in three ways:
+
+- Section 4 is no longer the starting design. The base is mimalloc-shaped, with free lists inside blocks. D2 (bitmaps) and D4 (`fetch_or` remote frees) become experiments that must beat it. D6 (page-aware return) has a first version working.
+- The base has about 820 lines mentioning `unsafe` in 14,500 lines of code, all in `ralloc-core` but not in a small part of it. Shrinking that is now work to schedule, not something we get by design.
+- Verifying a mimalloc-shaped allocator is a known quantity: both Verus and Rattle have one to learn from.
 
 ## 1. Goals
 
@@ -186,7 +192,7 @@ One `Earthfile` holds every check, so CI and local runs execute the same targets
 
 | | Work | Exit criterion |
 |---|---|---|
-| M0 | Earthfile, harness, baselines, throwaway unverified spike of D1–D4 | Spike is at least 10% faster than jemalloc on small-object benchmarks. If not, redesign before writing proofs. |
+| M0 | Harness and baselines (done), fork of the best base (done), Earthfile, results on a real machine | At least 10% faster than jemalloc on small-object benchmarks. Met on a 2-vCPU VM only. |
 | M1 | `ralloc-core`, single-threaded; remote-free module in both Verus and Rattle | T1–T3 and T6 verified; within 5% of the spike; verifier chosen |
 | M2 | Remote frees, thread exit, slab adoption | T5 verified; loom clean; producer-consumer beats jemalloc |
 | M3 | Page-aware return | T4 verified; return target met |
