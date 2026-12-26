@@ -193,7 +193,7 @@ One `Earthfile` holds every check, so CI and local runs execute the same targets
 | M4 | Large allocations, realloc, alignment | Full suite runs |
 | M5 | Tuning, AArch64, macOS, release | All section 1 criteria met |
 
-M0 comes first because the existing verified allocator is 2–14x slower than its unverified model on hot benchmarks. We need to know the design has speed to spare, and to write proofs around the fast code rather than the reverse.
+M0 comes first because Verus-mimalloc is 2–14x slower than mimalloc itself on hot benchmarks. We need to know the design has speed to spare, and to write proofs around the fast code rather than the reverse.
 
 ## 8. Main risks
 
