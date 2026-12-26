@@ -3273,8 +3273,12 @@ mod free_slot_tests {
         if crate::options::is_enabled(5) {
             for &b in &blocks[1..] {
                 // SAFETY: the slot is free but still mapped and accessible:
-                // the purge keeps it so, which is what this reads.
-                let tail = unsafe { b.add(bs - 1).read_volatile() };
+                // the purge keeps it so, which is what this reads. The last
+                // whole page of the slot: a page it shares with the next one
+                // holds that one's link, and stays.
+                let end = (b.addr() + bs) & !(os::page_size() - 1);
+                // SAFETY: as above.
+                let tail = unsafe { b.add(end - 1 - b.addr()).read_volatile() };
                 assert_eq!(tail, 0, "a purged slot kept its contents");
             }
         }
@@ -3311,6 +3315,53 @@ mod free_slot_tests {
             }
         }
         crate::options::set(15, -1);
+    }
+
+    /// Neighbouring blocks of a medium class start at different places in
+    /// their OS pages, unless page alignment was asked for, and each is still
+    /// found from any pointer into it.
+    #[test]
+    #[cfg(not(ra_small_profile))]
+    fn medium_blocks_start_at_varied_cache_lines() {
+        use crate::alloc::{malloc_aligned, usable_size};
+        let _g = crate::arena::adopt_tests::lock();
+        for bs in [12, 16, 20, 32, 40, 64].map(|k| k * 1024) {
+            let blocks: [_; 6] = core::array::from_fn(|_| malloc(bs));
+            let mut starts = blocks.map(|b| b.addr() % 4096);
+            starts.sort_unstable();
+            assert!(
+                starts.windows(2).all(|w| w[0] != w[1]),
+                "{bs}-byte blocks share a page offset: {starts:?}"
+            );
+            for b in blocks {
+                assert_eq!(b.addr() % 64, 0);
+                // SAFETY: live, written in full and freed once.
+                unsafe {
+                    assert!(usable_size(b) >= bs);
+                    b.write_bytes(0xAB, usable_size(b));
+                }
+            }
+            for b in blocks {
+                // SAFETY: as above.
+                unsafe { free(b) };
+            }
+            // Oversized and adjusted, up to 48 KiB: the free is of a pointer
+            // into a block. Above, a slice each.
+            let paged: [_; 6] = core::array::from_fn(|_| malloc_aligned(bs, 4096));
+            for (i, b) in paged.iter().enumerate() {
+                assert!(!b.is_null() && b.addr() % 4096 == 0);
+                assert!(bs <= 48 * 1024 || b.addr() % SEGMENT_SLICE_SIZE == 0);
+                // SAFETY: live, `bs` bytes long.
+                unsafe { b.write_bytes(i as u8, bs) };
+            }
+            for (i, &b) in paged.iter().enumerate() {
+                // SAFETY: live, freed once.
+                unsafe {
+                    assert!((0..bs).step_by(997).all(|o| *b.add(o) == i as u8));
+                    free(b);
+                }
+            }
+        }
     }
 
     /// Under a positive delay an unforced collect only stamps a free slot;

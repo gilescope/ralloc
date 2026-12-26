@@ -147,6 +147,30 @@ CPU milliseconds, median of 40 shuffled runs (`bench/shuffle.py`):
 
 **`vec_grow` is about 12% behind jemalloc.** Over 60 shuffled runs: 63.9 against 57.0 ms at the median, 47.7 against 42.9 at best. ralloc runs 11% fewer instructions there and has as many simulated cache misses, and mimalloc is 21% behind. A guess, not tested: it grows eight vectors side by side, and mimalloc-shaped allocators place their buffers at the same offset within a page, which processors handle badly.
 
+## Step 7: medium blocks no longer line up
+
+**The guess from step 6 holds.** Every 16 or 32 KiB block started at offset 0 of an OS page. A toy allocator, in which only that offset changed, ran the `vec_grow` loop 11% faster with buffers 64 bytes apart (median 46.0 against 51.7 ms, 40 shuffled runs). jemalloc varies the offset of blocks from 16 KiB up.
+
+**What.** Blocks over 8 KiB, up to 64 KiB, are spaced by their size plus one cache line. Most classes have room to spare at the end of a slab. The 10, 16, 32 and 64 KiB classes hold one block fewer.
+
+CPU milliseconds, median of 40 shuffled runs:
+
+| | step 6 | step 7 | jemalloc | yimalloc |
+|---|---|---|---|---|
+| `vec_grow` | 62.8 | **54.9** | 56.7 | 56.0 |
+| `medium` | 87.7 | **76.2** | 416.5 | 107.9 |
+| `large` | 47.5 | 48.0 | 127.9 | 34.3 |
+
+Across the suite, 0.66x jemalloc (core), against 0.68 for step 6, 0.85 yimalloc and 0.86 mimalloc in the same run. The worst load is `vec_grow` at 1.04, which is within noise.
+
+The price:
+
+- **Memory.** `medium` peaks at 24.1 MiB, from 22.9.
+- **Page-aligned blocks.** They used to be aligned for free, and now take a bigger block and use the aligned part of it. Over 48 KiB they get a 64 KiB slice each. On random 16, 32 and 64 KiB blocks (`paged`), the peak is 14.9 MiB against 13.6 before, and 117 ns against 177. jemalloc and yimalloc peak at 14.7 and 15.0.
+- **Code.** 180 bytes more, at 47.8 KB.
+
+Pauses and memory return are level with step 6, and all five feature modes pass. One older test read the last byte of a freed block, which now shares an OS page with the next block, and was changed to read the last whole page.
+
 ## `z`: small code for WebAssembly
 
 `ralloc` with the `z` feature is a separate small allocator, `ralloc-tiny`, under the same `Ralloc` name. The general one is unchanged by it. It needs no block headers, because Rust passes sizes back on free.
@@ -168,9 +192,9 @@ Bytes added to a module over an allocator that never frees (`opt-level = "z"`, `
 
 ## Next
 
-1. **`vec_grow`**: test the guess above. If it holds, start large and medium blocks at varied cache lines, if that costs no memory worth having.
-2. **`large`**: still 1.3x yimalloc, which keeps freed blocks in bins by size. **`medium`**: about twice its peak memory.
-3. **Less code.** 47.6 KB of machine code, and 14,500 lines of source to verify. Look for whole features a Rust-only allocator can drop.
+1. **`large`**: 1.4x yimalloc, which keeps freed blocks in bins by size.
+2. **`medium`**: twice yimalloc's peak memory.
+3. **Less code.** 47.8 KB of machine code, and 14,500 lines of source to verify. Look for whole features a Rust-only allocator can drop.
 4. **`larson`**: 16 MiB at peak against yimalloc's 6.
 5. **Idle processes.** Needs a background thread, which is a decision for Giles.
 6. **A real machine:** 8 or more cores, `perf`, and hugepages. Giving back 4 KiB pages may break up huge pages; untested here.

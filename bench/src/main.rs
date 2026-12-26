@@ -154,6 +154,25 @@ fn run(name: &str) -> usize {
             }
             n * 12
         }
+        // Random replacement of page-aligned blocks of 16, 32 and 64 KiB.
+        "paged" => {
+            let layout = |k| Layout::from_size_align(1usize << (14 + k), 4096).unwrap();
+            let mut v = vec![(std::ptr::null_mut::<u8>(), layout(0)); 200];
+            for _ in 0..3_000_000 {
+                let (p, l) = &mut v[rng.below(200)];
+                unsafe {
+                    if !p.is_null() {
+                        dealloc(*p, *l);
+                    }
+                    *l = layout(rng.below(3));
+                    *p = alloc(*l);
+                    for o in (0..l.size()).step_by(4096) {
+                        p.add(o).write(1);
+                    }
+                }
+            }
+            3_000_000
+        }
         "vec_grow" => {
             let n = 1_500;
             for _ in 0..n {

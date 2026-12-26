@@ -124,6 +124,31 @@ pub const fn bin_size(bin: usize) -> usize {
     }
 }
 
+/// What a block of a medium class takes beyond the class's size: a cache line.
+/// Without it every block of 16 or 32 KiB starts at the same place in its OS
+/// page, and a program that works through several buffers side by side has them
+/// compete for the same few cache sets (`vec_grow`: 11% of its time).
+///
+/// Most classes do not fill their slab to the end, and hold as many as before.
+const COLOR: usize = if cfg!(ra_small_profile) { 0 } else { 64 };
+
+/// How far apart the blocks of `bin` are, which is their `Page::block_size`.
+#[inline]
+pub const fn block_stride(bin: usize) -> usize {
+    let size = bin_size(bin);
+    if size > crate::types::SMALL_OBJ_SIZE_MAX && size <= MEDIUM_OBJ_SIZE_MAX {
+        size + COLOR
+    } else {
+        size
+    }
+}
+
+/// Whether blocks of `bsize` are of a class that [`block_stride`] spaces out.
+#[inline(always)]
+const fn spaced(bsize: usize) -> bool {
+    COLOR != 0 && bsize > crate::types::SMALL_OBJ_SIZE_MAX
+}
+
 /// `mi_good_size`: the size actually allocated for a request â€” the bin's block
 /// size for binned sizes, page-rounded for huge ones.
 #[inline]
@@ -199,7 +224,9 @@ const fn recip32(d: u64) -> u64 {
     (1u64 << 32).div_ceil(d)
 }
 
-/// `n / bsize` for any `bsize` that is a bin's block size, WITHOUT a `div`.
+/// `n / bsize` for any `bsize` that is a bin's [`block_stride`], WITHOUT a
+/// `div` for the small classes. The rest take one: they get here only when a
+/// slab is made, and on a pointer into the middle of a block.
 ///
 /// A division by a runtime value is a real `div` — 20-40 cycles and not
 /// pipelined. This removes it using a fact about this allocator's bin
@@ -228,6 +255,9 @@ const fn recip32(d: u64) -> u64 {
 /// = 2^19, and `k >= 3` shrinks it further. Debug builds assert it.
 #[inline(always)]
 pub(crate) fn div_by_block_size(n: usize, bsize: usize) -> usize {
+    if spaced(bsize) {
+        return (n as u32 / bsize as u32) as usize;
+    }
     let k = bsize.trailing_zeros();
     let odd = bsize >> k;
     let m = (n >> k) as u64;
@@ -260,6 +290,9 @@ pub(crate) fn div_by_block_size(n: usize, bsize: usize) -> usize {
 /// interior pointers. Debug builds assert the precondition.
 #[inline(always)]
 pub(crate) fn exact_div_by_block_size(n: usize, bsize: usize) -> usize {
+    if spaced(bsize) {
+        return (n as u32 / bsize as u32) as usize;
+    }
     const INV3: usize = crate::page::odd_mod_inverse(3);
     const INV5: usize = crate::page::odd_mod_inverse(5);
     const INV7: usize = crate::page::odd_mod_inverse(7);
@@ -430,7 +463,7 @@ mod div_helper_tests {
     #[test]
     fn div_by_block_size_equals_real_division() {
         for bin in 1..BIN_COUNT {
-            let bs = bin_size(bin);
+            let bs = block_stride(bin);
             if bs == 0 {
                 continue;
             }
@@ -447,14 +480,14 @@ mod div_helper_tests {
 
 #[cfg(test)]
 mod exact_div_tests {
-    use super::{bin_size, div_by_block_size, exact_div_by_block_size};
+    use super::{block_stride, div_by_block_size, exact_div_by_block_size};
 
     /// The inverses are derived, so prove the derivation: for every bin size
     /// and every exact multiple, the cheap form must equal real division.
     #[test]
     fn exact_form_matches_real_division_for_every_bin() {
         for bin in 1..=40usize {
-            let bs = bin_size(bin);
+            let bs = block_stride(bin);
             if bs == 0 {
                 continue;
             }
@@ -474,7 +507,7 @@ mod exact_div_tests {
     #[test]
     fn general_form_agrees_on_multiples_and_survives_non_multiples() {
         for bin in 1..=40usize {
-            let bs = bin_size(bin);
+            let bs = block_stride(bin);
             if bs == 0 {
                 continue;
             }

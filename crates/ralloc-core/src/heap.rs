@@ -359,7 +359,7 @@ const EMPTY_QUEUES: [PageQueue; BIN_COUNT] = {
     }; BIN_COUNT];
     let mut i = 1;
     while i <= MAX_NORMAL_BIN {
-        pages[i].block_size = bins::bin_size(i);
+        pages[i].block_size = bins::block_stride(i);
         i += 1;
     }
     pages
@@ -1454,9 +1454,9 @@ impl Heap {
                 return ptr::null_mut();
             };
             (*p).block_size = bsize;
-            // `bsize` here is `bins::bin_size(bin)`, so the odd part is in
-            // {1,3,5,7} and this is four constant divisions (multiplies),
-            // not a runtime `div`. Refuted once before, but only as a pair
+            // `bsize` here is `bins::block_stride(bin)`: for a small class the
+            // odd part is in {1,3,5,7} and this is four constant divisions
+            // (multiplies), not a runtime `div`. Refuted once before, but only as a pair
             // with the `page_extend` substitution that was itself the loss.
             (*p).reserved =
                 crate::bins::div_by_block_size(slices * SEGMENT_SLICE_SIZE, bsize) as u16;
@@ -1983,13 +1983,24 @@ impl Heap {
             // per aligned allocation that lands here (29% of them on
             // `rptest`).
             let b = bins::bin(size);
-            if bins::is_aligned_to(bins::bin_size(b), align) {
+            if bins::is_aligned_to(bins::block_stride(b), align) {
                 return self.malloc_in_bin(size, b);
             }
             let asize = (size.max(1) + align - 1) & !(align - 1);
             let ab = bins::bin(asize);
-            if bins::is_aligned_to(bins::bin_size(ab), align) {
+            if bins::is_aligned_to(bins::block_stride(ab), align) {
                 return self.malloc_in_bin(asize, ab);
+            }
+            // Medium blocks are not page-aligned (`bins::block_stride`). One
+            // that nearly fills a slice gets a slice, which is.
+            if size > SEGMENT_SLICE_SIZE / 4 * 3 && !cfg!(ra_small_profile) {
+                self.heartbeat();
+                self.stats.generic += 1;
+                let r = self.large_alloc(size);
+                if !r.0.is_null() {
+                    return r;
+                }
+                // The general path below collects and tries again.
             }
         }
         self.stats.generic += 1;

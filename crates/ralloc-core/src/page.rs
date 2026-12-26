@@ -2152,14 +2152,14 @@ pub unsafe fn page_all_free(page: *mut Page) -> bool {
 #[cfg(all(test, feature = "blockmap"))]
 mod blockmap_index_tests {
     use super::*;
-    use crate::bins::bin_size;
+    use crate::bins::block_stride;
 
     /// `(delta >> k) * inv(odd)` must equal `delta / block_size` for every bin
     /// size and every block position in a 64 KiB page.
     #[test]
     fn index_matches_real_division_for_every_bin() {
         for bin in 1..=40usize {
-            let bs = bin_size(bin);
+            let bs = block_stride(bin);
             if bs == 0 {
                 continue;
             }
@@ -2192,7 +2192,7 @@ mod blockmap_index_tests {
         let mut saw_containing = 0;
         let mut saw_garbage = 0;
         for bin in 2..=40usize {
-            let bs = bin_size(bin);
+            let bs = block_stride(bin);
             if bs <= 1 {
                 continue;
             }
