@@ -183,7 +183,7 @@ MiB left 1.5 s after freeing 226 MiB of large blocks:
 |---|---|---|---|---|---|
 | all, light work | 226 | **4** | 153 | 249 | 117 |
 | all, then idle | 226 | 226 | 153 | 249 | 116 |
-| 95% at random, light work | 226 | 226 | 185 | – | 129 |
+| 95% at random, light work | 226 | 226 | 185 | 249 | 129 |
 
 The last row falls to 17 MiB by 5 s. The middle one stays: a process that stops dead makes no call to do the work in.
 
