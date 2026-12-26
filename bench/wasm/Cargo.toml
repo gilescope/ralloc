@@ -12,8 +12,8 @@ crate-type = ["cdylib"]
 # One allocator per build; none means Rust's default, dlmalloc.
 [features]
 bump = []
-tiny = ["dep:ralloc-tiny"]
 ralloc = ["dep:ralloc"]
+ralloc-z = ["ralloc", "ralloc/z"]
 talc = ["dep:talc"]
 lol = ["dep:lol_alloc"]
 wasmalloc = ["dep:wasmalloc"]
@@ -24,7 +24,6 @@ rlsf = ["dep:rlsf"]
 size = []
 
 [dependencies]
-ralloc-tiny = { path = "../../crates/ralloc-tiny", optional = true }
 ralloc = { path = "../../crates/ralloc", optional = true }
 talc = { version = "5", optional = true }
 lol_alloc = { version = "0.4", optional = true }

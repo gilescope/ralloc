@@ -7,8 +7,8 @@
 //!
 //! Rust passes a block's size back when it frees it, so blocks carry no header.
 //!
-//! - **Small** blocks have a free list for each multiple of [`UNIT`], filled a
-//!   [`RUN`] at a time in address order.
+//! - **Blocks up to [`MAX`]** have a free list for each size class, four classes
+//!   to a doubling. Small ones are carved a [`RUN`] at a time, in address order.
 //! - **Everything else**, runs included, comes first fit from one list of free
 //!   extents in address order, which merges neighbours.
 //!
@@ -26,18 +26,19 @@ struct Node {
     size: usize,
 }
 
-/// Every size is rounded up to a multiple of this, which is also the alignment
-/// that small blocks have.
+/// The smallest block, and the alignment that blocks of a class have.
 const UNIT: usize = size_of::<Node>();
-/// Small sizes are 1 to this many units.
-const CLASSES: usize = 32;
-/// Bytes carved into small blocks at a time.
+/// The largest size that has a class.
+const MAX: usize = 32768;
+/// The number of classes: the class of `MAX`.
+const CLASSES: usize = 4 * (MAX.ilog2() - UNIT.ilog2() - 1) as usize;
+/// Bytes carved into blocks at a time, if a block is smaller.
 const RUN: usize = 1024;
 /// What memory grows by.
 const PAGE: usize = 65536;
 
 struct Heap {
-    /// `lists[n]` heads the free blocks of `n` units, and `lists[0]` the free
+    /// `lists[class]` heads the free blocks of a class, and `lists[0]` the free
     /// extents. Zero ends a list.
     lists: [usize; CLASSES + 1],
 }
@@ -68,20 +69,44 @@ impl RallocTiny {
     }
 }
 
-/// The class of a layout in units, or 0 if it is served as an extent.
+/// The distance between classes around `size`, as a shift.
 #[inline(always)]
-fn class(size: usize, align: usize) -> usize {
-    if size <= CLASSES * UNIT && align <= UNIT { size / UNIT } else { 0 }
+fn step(size: usize) -> u32 {
+    ((size - 1) | (4 * UNIT)).ilog2() - 2
 }
 
+/// The class of a rounded size, or 0 if it is served as an extent.
+#[inline(always)]
+fn class(size: usize, align: usize) -> usize {
+    if size > MAX || align > UNIT {
+        return 0;
+    }
+    let step = step(size);
+    (size >> step) + 4 * (step - UNIT.ilog2()) as usize
+}
+
+/// The size of the blocks that serve `size`.
 #[inline(always)]
 fn round(size: usize) -> usize {
     // No overflow: a `Layout` size is at most `isize::MAX`.
-    (size + UNIT - 1) & !(UNIT - 1)
+    let step = 1 << if size > MAX { UNIT.ilog2() } else { step(size) };
+    (size + step - 1) & !(step - 1)
 }
 
 impl Heap {
-    /// A block of `size` bytes, a multiple of `UNIT`, or 0.
+    /// The head of a class's list. Not an index, since the bounds check's
+    /// message would weigh more than the allocator.
+    ///
+    /// # Safety
+    /// `class` came from [`class`], which gives at most `CLASSES`.
+    #[inline(always)]
+    unsafe fn list(&mut self, class: usize) -> *mut usize {
+        debug_assert!(class <= CLASSES);
+        // SAFETY: in bounds, per contract.
+        unsafe { self.lists.as_mut_ptr().add(class) }
+    }
+
+    /// A block of `size` bytes, a rounded size, or 0.
     ///
     /// # Safety
     /// The lists hold only free memory of this heap. So for all below.
@@ -95,21 +120,25 @@ impl Heap {
         // SAFETY: per contract. A run is a free extent, so its blocks are free
         // and distinct.
         unsafe {
-            let mut head = self.lists[class];
+            let list = self.list(class);
+            let mut head = *list;
             if head == 0 {
-                let run = self.take(RUN / size * size, UNIT);
+                // No layout of a class has size 0, and the check would weigh.
+                core::hint::assert_unchecked(size != 0);
+                let len = size.max(RUN) / size * size;
+                let run = self.take(len, UNIT);
                 if run == 0 {
                     return 0;
                 }
                 // Back to front, so that the list runs in address order.
-                let mut block = run + RUN / size * size;
+                let mut block = run + len;
                 while block != run {
                     block -= size;
                     (*at::<Node>(block)).next = head;
                     head = block;
                 }
             }
-            self.lists[class] = (*at::<Node>(head)).next;
+            *self.list(class) = (*at::<Node>(head)).next;
             head
         }
     }
@@ -124,8 +153,11 @@ impl Heap {
             return unsafe { self.give(p, size) };
         }
         // SAFETY: a block has room for a link.
-        unsafe { (*at::<Node>(p)).next = self.lists[class] };
-        self.lists[class] = p;
+        unsafe {
+            let list = self.list(class);
+            (*at::<Node>(p)).next = *list;
+            *list = p;
+        }
     }
 
     /// Cut `size` bytes out of the first extent that has them, growing memory
@@ -294,3 +326,27 @@ mod lock {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classes_are_in_order_and_in_bounds() {
+        let mut last = (0, 0);
+        for size in 1..=MAX {
+            let got = round(size);
+            let class = class(got, UNIT);
+            assert!(got >= size && got % UNIT == 0 && round(got) == got);
+            assert!((1..=CLASSES).contains(&class), "{size} is class {class}");
+            // Waste is under a unit or a fifth.
+            assert!(
+                got - size < UNIT || (got - size) * 5 <= got,
+                "{size} got {got}"
+            );
+            assert!(class == last.0 && got == last.1 || class == last.0 + 1 && got > last.1);
+            last = (class, got);
+        }
+        assert_eq!(last, (CLASSES, MAX));
+        assert_eq!(super::class(round(MAX + 1), UNIT), 0);
+    }
+}

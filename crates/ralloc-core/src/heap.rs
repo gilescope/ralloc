@@ -184,17 +184,18 @@ pub const LARGE_CACHE_MAX_SLICES: usize = (4 << 20) / SEGMENT_SLICE_SIZE;
 
 /// Generic trips between looks at the clock.
 const TICK: usize = 64;
-/// The same while a sweep is under way.
-const TICK_MID_SWEEP: usize = 1;
 /// Nanoseconds between sweeps, at least.
 const SWEEP_EVERY: u64 = 50_000_000;
 /// One part in this many of the time may go on sweeping.
 const SWEEP_SHARE: u64 = 20;
-/// Nanoseconds a slice of a sweep may take. A slice ends with the page it is on.
-const SLICE_MIN: u64 = 50_000;
-const SLICE_MAX: u64 = 250_000;
-/// Short spans purged between looks at the clock.
-const SHORT_SPANS: usize = 4;
+/// Nanoseconds of the past that steps may still make up for.
+const SWEEP_CREDIT: u64 = 20_000_000;
+/// Nanoseconds after which a step takes on nothing more.
+const STEP: u64 = 6_000;
+/// The same in a program that makes few calls.
+const STEP_QUIET: u64 = 40_000;
+/// Purges in one step, at most.
+const STEPS: usize = 16;
 
 /// The heap.
 // Four flags, and they stay four `bool`s: each is an independent fact read on
@@ -298,15 +299,14 @@ pub struct Heap {
     /// (`Segment::purge_expire`) [`Heap::retire_span`] has seen, or the end
     /// of the current look's delay.
     pub purge_next: u64,
-    /// When [`Heap::purge_tick`] last looked at this heap's free spans, in
-    /// milliseconds of `prim::clock_now`, wrapping.
-    pub purge_seen_ms: u32,
     /// When [`Heap::sweep`] next looks for OS pages to give back, as a
     /// `prim::clock_now` time; 0 before the first look at the clock.
     pub sweep_next: u64,
-    /// When the last slice of a sweep ended.
-    pub sweep_last: u64,
-    /// The bin where the next slice picks up.
+    /// How long the step under way may take.
+    pub sweep_step: u64,
+    /// Whether a sweep is under way.
+    pub sweeping: bool,
+    /// The bin where its next step picks up.
     pub sweep_bin: usize,
     /// How many of that bin's pages have had their look.
     pub sweep_skip: usize,
@@ -409,9 +409,9 @@ impl Heap {
             stats: Stats::new(),
             no_reclaim: false,
             purge_next: 0,
-            purge_seen_ms: 0,
             sweep_next: 0,
-            sweep_last: 0,
+            sweep_step: STEP,
+            sweeping: false,
             sweep_bin: 1,
             sweep_skip: 0,
             tick_every: TICK,
@@ -783,7 +783,7 @@ impl Heap {
                 // and re-tested a flag that is constant on the path that
                 // matters — `xor %eax,%eax` … `test %al,%al; je`, two dead
                 // instructions on every medium hit (opscan `big`/`large`).
-                if unsafe { crate::page::page_collect(p) } {
+                if unsafe { crate::page::page_collect_ordered(p) } {
                     self.saw_remote_free = true;
                 }
                 // SAFETY: as above.
@@ -838,7 +838,7 @@ impl Heap {
             let q: *mut PageQueue = &raw mut self.pages[bin];
             let p = (*q).first;
             if !p.is_null() {
-                page_collect(p);
+                crate::page::page_collect_ordered(p);
                 if !(*p).free.is_null() {
                     // Already the queue head, so the reorder the walk performs
                     // is a no-op here and is left out of this frame.
@@ -947,23 +947,29 @@ impl Heap {
         self.tick_every = TICK;
         // SAFETY: owner thread; neither allocates.
         unsafe {
-            if self.generic_trips >= every {
-                self.generic_trips = 0;
-                self.collect_inner(false, false);
-            }
-            if crate::page::HOLES && crate::options::get(15) > 0 {
+            if !crate::OS_PAGES {
+                // No clock to pace a sweep by, and memory is small.
+                if self.generic_trips >= every {
+                    self.generic_trips = 0;
+                    self.collect_inner(false, false);
+                }
+            } else {
                 let now = crate::prim::clock_now();
                 if self.sweep_next == 0 {
                     // A new heap has had nothing for long.
                     self.sweep_next = now + SWEEP_EVERY;
-                    self.sweep_last = now;
-                } else if now >= self.sweep_next {
+                }
+                if self.generic_trips >= every {
+                    self.generic_trips = 0;
+                    self.sweep_next = self.sweep_next.min(now);
+                }
+                if now >= self.sweep_next {
                     self.sweep(now);
                 }
-                if self.sweep_bin != 1 || self.sweep_skip != 0 {
-                    // Mid-sweep. A quiet program makes few trips, and would
-                    // take many times longer to finish than it has to.
-                    self.tick_every = TICK_MID_SWEEP;
+                if self.sweeping {
+                    // A quiet program makes few trips, and would take many
+                    // times longer to finish than it has to.
+                    self.tick_every = 1;
                 }
             }
         }
@@ -971,81 +977,146 @@ impl Heap {
         self.generic_countdown = self.tick_every;
     }
 
-    /// Give back what this heap has held free since the last sweep: OS pages
-    /// inside small pages, free spans, and chunks waiting in the arenas.
+    /// One step of the sweep that keeps the heap tidy: it collects what other
+    /// threads freed, retires empty pages, and gives back memory that has
+    /// stayed free. A sweep that has been over everything rests
+    /// [`SWEEP_EVERY`].
     ///
-    /// A sweep runs in slices, since walking a large heap in one go stalled
-    /// whichever allocation it landed on for tens of milliseconds. A slice
-    /// may take 1/[`SWEEP_SHARE`] of the time since the one before, within
-    /// [`SLICE_MIN`] and [`SLICE_MAX`]; a finished sweep rests [`SWEEP_EVERY`].
+    /// Any allocation may be the one that lands here, so a step is a few
+    /// microseconds of work whatever the size of the heap. This replaces the
+    /// collect of the whole heap every 10,000 generic trips.
+    ///
+    /// Steps take about 1/[`SWEEP_SHARE`] of the time, counting back at most
+    /// [`SWEEP_CREDIT`] of it.
     ///
     /// # Safety
     /// Owner thread.
     unsafe fn sweep(&mut self, now: u64) {
-        let budget =
-            (now.saturating_sub(self.sweep_last) / SWEEP_SHARE).clamp(SLICE_MIN, SLICE_MAX);
-        // SAFETY: forwarded contract; queue members are live pages of this heap.
-        let done = unsafe { self.sweep_slice(now, now + budget) };
-        let end = crate::prim::clock_now();
-        self.sweep_last = end;
-        self.sweep_next = end
-            + if done {
-                self.sweep_bin = 1;
-                SWEEP_EVERY
-            } else {
-                end.saturating_sub(now) * SWEEP_SHARE
-            };
+        self.sweeping = true;
+        // Far behind, the program is quiet, and the few trips it makes have to
+        // carry more.
+        let quiet = now.saturating_sub(self.sweep_next) >= SWEEP_CREDIT;
+        self.sweep_step = if quiet { STEP_QUIET } else { STEP };
+        // SAFETY: forwarded contract.
+        let done = unsafe { !(self.sweep_pages(now) || self.give_back(now)) };
+        let took = crate::prim::clock_now().saturating_sub(now);
+        self.sweep_next = if done {
+            self.sweeping = false;
+            self.sweep_bin = 1;
+            now + SWEEP_EVERY
+        } else {
+            self.sweep_next.max(now.saturating_sub(SWEEP_CREDIT)) + took * SWEEP_SHARE
+        };
     }
 
-    /// One slice of [`Heap::sweep`], until about `until`: whether it got to
-    /// the end.
+    /// The part of a step that goes over pages. `false` once all have had
+    /// their look.
     ///
     /// # Safety
     /// Owner thread.
-    unsafe fn sweep_slice(&mut self, now: u64, until: u64) -> bool {
+    unsafe fn sweep_pages(&mut self, now: u64) -> bool {
+        let purge = crate::options::get(15) > 0;
         let decommits = crate::options::is_enabled(5);
-        // SAFETY: per contract.
+        let small_os_pages = crate::page::HOLES && crate::os::page_size() == 4096;
+        let mut looks = 0;
+        // SAFETY: owner thread; queue members are live pages of this heap.
         unsafe {
-            if crate::os::page_size() == 4096 {
-                while self.sweep_bin <= MAX_NORMAL_BIN {
-                    // The queue may have changed since the last slice. Then
-                    // some pages are looked at twice or not at all this time.
-                    let mut p = self.pages[self.sweep_bin].first;
-                    for _ in 0..self.sweep_skip {
-                        if p.is_null() {
-                            break;
-                        }
-                        p = (*p).next;
+            while self.sweep_bin <= MAX_NORMAL_BIN {
+                let bin = self.sweep_bin;
+                // The queue may have changed since the last step. Then some
+                // pages are looked at twice, or not at all this time.
+                let mut p = self.pages[bin].first;
+                for _ in 0..self.sweep_skip {
+                    if p.is_null() {
+                        break;
                     }
-                    while !p.is_null() {
-                        self.sweep_skip += 1;
-                        if self.punch_page(p, false, decommits)
-                            && crate::prim::clock_now() >= until
-                        {
-                            return false;
-                        }
-                        p = (*p).next;
-                    }
-                    self.sweep_skip = 0;
-                    self.sweep_bin += 1;
+                    p = (*p).next;
                 }
+                while !p.is_null() {
+                    let next = (*p).next;
+                    looks += 1;
+                    self.sweep_skip += 1;
+                    if crate::page::page_has_remote_frees(p) && page_collect(p) {
+                        self.saw_remote_free = true;
+                    }
+                    let mut worked = false;
+                    if page_all_free(p) {
+                        queue_remove(&raw mut self.pages[bin], p);
+                        self.update_direct(bin);
+                        self.sweep_skip -= 1;
+                        // The segment is not touched again, and `next` is
+                        // queued, so its own stays.
+                        let _ = self.retire_span(segment_of(p.cast::<u8>()), p);
+                        worked = true;
+                    } else if purge && (*p).block_size >= 2 * crate::os::page_size() {
+                        self.stats.purges += crate::page::page_purge_free_slots(
+                            p,
+                            Some((now / 1_000_000) as u32),
+                            segment::delay_ms(),
+                            decommits,
+                        ) as u64;
+                        worked = true;
+                    } else if purge && small_os_pages {
+                        worked = self.punch_page(p, false, decommits);
+                    }
+                    if (worked || looks % 16 == 0)
+                        && crate::prim::clock_now() >= now + self.sweep_step
+                    {
+                        return true;
+                    }
+                    p = next;
+                }
+                if self.pages[bin].first.is_null() {
+                    self.queues_live[bin] = 0;
+                }
+                self.sweep_skip = 0;
+                self.sweep_bin += 1;
             }
-            if self.purge_next != 0 {
-                self.purge_tick();
+        }
+        false
+    }
+
+    /// Give back a little of the memory outside pages that has stayed free:
+    /// chunks waiting in the arenas, then free spans. Whether there was any.
+    ///
+    /// # Safety
+    /// Owner thread.
+    unsafe fn give_back(&mut self, now: u64) -> bool {
+        if crate::options::get(15) <= 0 {
+            return false;
+        }
+        // Several steps if they turn out cheap, as they do over memory that
+        // is already gone.
+        for _ in 0..STEPS {
+            // SAFETY: per contract.
+            if !unsafe { self.give_back_step(now) } {
+                return false;
+            }
+            self.stats.purges += 1;
+            if crate::prim::clock_now() >= now + self.sweep_step {
+                break;
+            }
+        }
+        true
+    }
+
+    /// # Safety
+    /// Owner thread.
+    unsafe fn give_back_step(&mut self, now: u64) -> bool {
+        // SAFETY: per contract; `segments` are live segments of this heap.
+        unsafe {
+            if crate::arena::purge_step() || self.purge_tick() {
+                return true;
             }
             let mut s = self.segments;
             while !s.is_null() {
-                let n =
-                    segment::purge_short_spans(s, now, (SWEEP_EVERY / 1_000_000) as u32, SHORT_SPANS);
-                self.stats.purges += n as u64;
-                if n == SHORT_SPANS && crate::prim::clock_now() >= until {
-                    return false;
+                if segment::purge_short_spans(s, now, (SWEEP_EVERY / 1_000_000) as u32, 1) != 0 {
+                    return true;
                 }
                 s = (*s).next;
             }
-            self.stats.purges += crate::arena::purge_due(false) as u64;
         }
-        true
+        false
     }
 
     /// [`crate::page::page_punch_holes`] on `p` if it could have an OS page to
@@ -1061,7 +1132,6 @@ impl Heap {
             if (*p).slice_count != 1 || bsize >= 2 * 4096 {
                 return false;
             }
-            page_collect(p);
             let free = ((*p).capacity - (*p).used) as usize * bsize;
             if free < 4096 * (1 + (*p).holes.count_ones() as usize) {
                 return false;
@@ -1086,6 +1156,7 @@ impl Heap {
             for bin in 1..=MAX_NORMAL_BIN {
                 let mut p = self.pages[bin].first;
                 while !p.is_null() {
+                    page_collect(p);
                     self.punch_page(p, force, decommits);
                     p = (*p).next;
                 }
@@ -1238,7 +1309,7 @@ impl Heap {
                     // itself steals was not enough: the frees that hurt land on
                     // OTHER pages of the same heap, so the retry's own page
                     // never sees them and it never turned itself off.
-                    if page_collect(p) {
+                    if crate::page::page_collect_ordered(p) {
                         self.saw_remote_free = true;
                     }
                 }
@@ -1426,64 +1497,40 @@ impl Heap {
         }
     }
 
-    /// Give back the free spans this heap has now seen free for a whole
-    /// `purge_delay`, in every segment it owns.
-    ///
-    /// A scheduled purge used to run only when the SAME segment freed another
-    /// candidate, or on the periodic collect (every 10,000 generic trips). A
-    /// heap that freed its large spans and went on to other work kept them
-    /// resident for as long as that took: on fast-decomp's Godot run that was
-    /// about 120 MiB of the peak (issue 63). Carving a span is where a heap
-    /// takes memory, so it is where it looks at what it is holding.
-    ///
-    /// It looks at most once a delay, and purges a span only if the span was
-    /// already free at the LAST look: free then, free now, a delay or more
-    /// apart. Purging everything due at the first carve after a pause is what
-    /// a first cut did, and it purged exactly the memory about to be reused:
-    /// a loop that frees 50 MiB, sleeps 25 ms and allocates it again ran its
-    /// allocations 2.2 times slower, every page refaulted. Under this rule
-    /// that loop purges nothing, and a span nobody takes goes back at the
-    /// second look. The clock is read only while a deadline is running.
+    /// Give back one step of a free span that has waited its time. Whether
+    /// there was one.
     ///
     /// # Safety
-    /// Heap lock held.
-    #[cold]
-    #[inline(never)]
-    unsafe fn purge_tick(&mut self) {
-        if !(crate::OS_PAGES && crate::options::get(15) > 0) {
-            self.purge_next = 0;
-            return;
+    /// Owner thread.
+    unsafe fn purge_tick(&mut self) -> bool {
+        if self.purge_next == 0 {
+            return false;
         }
         let now = crate::prim::clock_now();
         if now < self.purge_next {
-            return;
+            return false;
         }
         let delay = segment::delay_ms();
-        let now_ms = (now / 1_000_000) as u32;
-        let since = now_ms.wrapping_sub(self.purge_seen_ms);
-        if since < delay {
-            // A deadline fell due inside the current look's delay.
-            self.purge_next = now.saturating_add(u64::from(delay - since) * 1_000_000);
-            return;
-        }
-        // SAFETY: heap lock held; the segment list is this heap's.
+        // SAFETY: owner thread; `segments` are live segments of this heap.
         unsafe {
             let mut left = false;
             let mut s = self.segments;
             while !s.is_null() {
                 if (*s).purge_expire != 0 {
-                    self.stats.purges += segment::purge_aged(s, now, since) as u64;
+                    if segment::purge_aged(s, now, delay) != 0 {
+                        return true;
+                    }
                     left |= (*s).purge_expire != 0;
                 }
                 s = (*s).next;
             }
-            self.purge_seen_ms = now_ms;
             self.purge_next = if left {
                 now.saturating_add(u64::from(delay) * 1_000_000).max(1)
             } else {
                 0
             };
         }
+        false
     }
 
     /// First-fit a span across owned segments, allocating a new segment when
@@ -1515,9 +1562,6 @@ impl Heap {
 
         // SAFETY: heap lock held; segments list is owned by this heap.
         unsafe {
-            if self.purge_next != 0 {
-                self.purge_tick();
-            }
             let mut seg = self.segments;
             while !seg.is_null() {
                 let was_empty = (*seg).used_pages == 0;
@@ -2780,10 +2824,30 @@ impl Heap {
                     // rightful owner will retire it.
                     let _ = segment::segment_free(seg);
                     self.stats.segments_freed += 1;
+                    self.pay_back();
                     return false; // RELEASED — `seg` is unmapped from here
                 }
             }
+            self.pay_back();
             true
+        }
+    }
+
+    /// A step of [`Heap::give_back`] for a page's worth of memory just freed,
+    /// so that a program that frees a lot gives it back as it goes, and none
+    /// of its calls gets the bill for the rest.
+    ///
+    /// # Safety
+    /// Owner thread.
+    #[inline]
+    unsafe fn pay_back(&mut self) {
+        if crate::OS_PAGES
+            && !self.exiting
+            && (self.purge_next != 0 || crate::arena::purge_waiting())
+        {
+            self.sweep_step = STEP;
+            // SAFETY: per contract.
+            unsafe { self.give_back(crate::prim::clock_now()) };
         }
     }
 

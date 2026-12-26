@@ -10,6 +10,7 @@ publish = false
 
 [dependencies]
 rusty_alloc = { package = "ralloc-core", path = "../ralloc-core", default-features = false }
+ralloc-tiny = { path = "../ralloc-tiny", optional = true }
 
 [features]
 default = ["std"]
@@ -18,6 +19,9 @@ debug_checks = ["rusty_alloc/debug_checks"]
 profile = ["rusty_alloc/profile"]
 secure = ["rusty_alloc/secure"]
 allocator-api = []
+# Smallest code instead of highest speed, for WebAssembly: `Ralloc` becomes the
+# allocator of `ralloc-tiny`. Nothing changes in builds without it.
+z = ["dep:ralloc-tiny"]
 
 [lints]
 workspace = true

@@ -794,17 +794,6 @@ pub unsafe fn segment_free(seg: *mut Segment) -> Result<(), PrimError> {
     // and a segment claimed again inside the window refaults nothing. Under
     // `0` its spans were purged as they were freed; under `< 0` nothing is.
     let pending = crate::OS_PAGES && crate::options::get(15) > 0;
-    /// Keeps the chunks that wait for the clock few: nothing may run again
-    /// to see their time come.
-    struct Bound(bool);
-    impl Drop for Bound {
-        fn drop(&mut self) {
-            if self.0 {
-                crate::arena::purge_excess();
-            }
-        }
-    }
-    let _bound = Bound(pending);
     if LAZY_COMMIT {
         // Nothing to restore: guard pages live only in Huge segments, and
         // purged or never-committed slices are recorded on the chunk instead
@@ -1006,6 +995,7 @@ unsafe fn span_mark(seg: *mut Segment, head: *mut Page, idx: usize, len: usize, 
             "span_mark: `head` is not slot `idx`"
         );
         (*head).slice_count = len as u16;
+        (*head).holes = 0;
         // Cache the payload start now, while `idx` is an integer — a shift, no
         // division. The refill path then reads `(*p).area` instead of
         // recovering it with `page_index` (see `Page::area`).
@@ -1225,6 +1215,9 @@ pub unsafe fn span_alloc_first(
 /// between its live pages, and under a delay only those that stay free are
 /// purged. One slice stays exempt: it is every small page a size class
 /// retires and takes back.
+/// Slices given back at a time, so that no call pays for much at once.
+const PURGE_STEP: usize = 1;
+
 const PURGE_MIN_SLICES: usize = if crate::types::MEDIUM_PAGE_SLICES > 2 {
     2
 } else {
@@ -1796,7 +1789,8 @@ unsafe fn schedule_purge(seg: *mut Segment, head: *mut Page, delay_ms: u64) -> u
                 .max(1);
             0
         } else if now >= exp {
-            purge_candidates(seg, Some(now))
+            // Overdue: the heap gives these back a step at a time.
+            0
         } else {
             0
         }
@@ -1844,14 +1838,35 @@ pub unsafe fn purge_aged(seg: *mut Segment, now: u64, min_age_ms: u32) -> usize 
                 let area = page_area(seg, page_index(seg, s));
                 // Strictly older: stamps are whole milliseconds, and a span
                 // freed in the millisecond of the last look was freed after it.
-                if now.wrapping_sub((*s).capacity) > min_age_ms
-                    && os::purge(area, len * SEGMENT_SLICE_SIZE, decommits).is_ok()
+                // One step: `holes` counts the slices already purged, a use it
+                // has no other of in a free span.
+                let from = (*s).holes as usize;
+                let step = if cfg!(windows) {
+                    len
+                } else {
+                    PURGE_STEP.min(len - from)
+                };
+                if n == 0
+                    && now.wrapping_sub((*s).capacity) > min_age_ms
+                    && os::purge(
+                        area.add(from * SEGMENT_SLICE_SIZE),
+                        step * SEGMENT_SLICE_SIZE,
+                        decommits,
+                    )
+                    .is_ok()
                 {
+                    n = 1;
+                    if from + step < len {
+                        (*s).holes = (from + step) as u16;
+                        left = true;
+                        s = (*s).next;
+                        continue;
+                    }
+                    (*s).holes = 0;
                     (*s).purged = true;
                     (*s).partly = false;
                     (*s).free_is_zero = purge_zeroes(decommits);
                     (*seg).purged_any = true;
-                    n += 1;
                 } else {
                     left = true;
                 }
@@ -2994,7 +3009,9 @@ mod purge_delay_tests {
             crate::options::set(15, 2);
             assert_eq!(span_free(seg, spans[1]), 0);
             std::thread::sleep(std::time::Duration::from_millis(20));
-            assert_eq!(span_free(seg, spans[3]), 1, "the expired A was not purged");
+            assert_eq!(span_free(seg, spans[3]), 0, "a free did more than its own");
+            let now = crate::prim::clock_now();
+            while purge_aged(seg, now, 10) != 0 {}
             assert!(
                 (*seg).pages[ia].purged,
                 "A, free past the delay, was not purged"
@@ -3889,11 +3906,8 @@ mod commit_footprint_tests {
                 0,
                 "a candidate is left and the deadline is gone"
             );
-            assert_eq!(
-                purge_aged(seg, now, 1),
-                1,
-                "a partly backed span was skipped"
-            );
+            let steps = (0..).take_while(|_| purge_aged(seg, now, 1) != 0).count();
+            assert_eq!(steps, 40, "a partly backed span goes a slice at a time");
             assert!((*v).purged && !(*v).partly);
             assert_eq!(
                 (*seg).purge_expire,
@@ -4324,9 +4338,7 @@ mod commit_footprint_tests {
     }
 
     /// A heap that freed large spans and went on to other work gives them
-    /// back when it carves a span, once it has seen them free for a whole
-    /// delay. Before, that took another large free in the same segment or
-    /// 10,000 generic trips.
+    /// back as it works, a step at a time.
     #[test]
     #[cfg_attr(miri, ignore)] // megabytes of writes, and sleeps
     fn a_heap_purges_what_it_has_seen_free_for_a_delay() {
@@ -4342,30 +4354,26 @@ mod commit_footprint_tests {
         crate::options::set(15, 1);
         retire_a_large_span(size);
         let before = stats().purges;
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        // A fresh page of a class this thread has not touched: one span
-        // carve, no large free, no collect. The heap sees the span free.
-        let p = malloc(3_333);
-        assert!(!p.is_null());
-        assert_eq!(
-            stats().purges,
-            before,
-            "purged at first sight: a span freed before a pause is the one a loop takes back"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        // Another class, another carve: free then, free now, a delay apart.
-        let q = malloc(5_555);
-        assert!(!q.is_null());
-        assert!(
-            stats().purges > before,
-            "a span left free across two looks a delay apart was not purged"
-        );
-        crate::options::set(15, -1);
-        // SAFETY: live, freed once.
-        unsafe {
-            free(p);
-            free(q);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        // Other work, with nothing large in it and no collect.
+        let mut most = 0;
+        for _ in 0..200 {
+            let blocks: [_; 256] = core::array::from_fn(|_| malloc(3_333));
+            for p in blocks {
+                assert!(!p.is_null());
+                let was = stats().purges;
+                // SAFETY: live, freed once.
+                unsafe { free(p) };
+                most = most.max(stats().purges - was);
+            }
         }
+        assert!(
+            stats().purges - before >= 24,
+            "a span left free was not purged"
+        );
+        // Counted in slices. One call may take several only if they are cheap.
+        assert!(most < 24, "one free paid for a whole span");
+        crate::options::set(15, -1);
     }
 
     /// The loop the observation rule exists for: free, pause longer than the

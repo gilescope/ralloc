@@ -32,14 +32,19 @@ fn model() {
     };
     for step in 0..400_000 {
         let grow_phase = (step / 40_000) % 2 == 0;
-        let key = live.range(rng.below(usize::MAX >> 1)..).next().or(live.iter().next()).map(|(k, _)| *k);
+        let key = live
+            .range(rng.below(usize::MAX >> 1)..)
+            .next()
+            .or(live.iter().next())
+            .map(|(k, _)| *k);
         match rng.below(10) {
             0..=1 if key.is_some() => {
                 let p = key.unwrap();
                 let (l, tag) = live.remove(&p).unwrap();
                 let most = [64, 600, 40_000][rng.below(3)];
                 let size = 1 + rng.below(most);
-                let q = unsafe { A.realloc(std::ptr::with_exposed_provenance_mut(p), l, size) }.expose_provenance();
+                let q = unsafe { A.realloc(std::ptr::with_exposed_provenance_mut(p), l, size) }
+                    .expose_provenance();
                 if q == 0 {
                     check(p, l.size(), tag); // Refused, so the old block stays.
                     live.insert(p, (l, tag));
@@ -77,11 +82,20 @@ fn model() {
         check(p, l.size(), tag);
         unsafe { A.dealloc(std::ptr::with_exposed_provenance_mut(p), l) };
     }
-    // Extents merged again: most of what was grown is one piece.
-    let big = Layout::from_size_align(32 << 20, 8).unwrap();
-    let p = unsafe { A.alloc(big) };
-    assert!(!p.is_null());
-    unsafe { A.dealloc(p, big) };
+    // Neighbouring extents merge, whichever order they come back in.
+    let third = Layout::from_size_align(100_000, 8).unwrap();
+    let whole = Layout::from_size_align(300_000, 8).unwrap();
+    unsafe {
+        let all = A.alloc(whole);
+        A.dealloc(all, whole);
+        for order in [[0, 1, 2], [2, 1, 0], [0, 2, 1], [1, 0, 2]] {
+            let parts = [A.alloc(third), A.alloc(third), A.alloc(third)];
+            order.iter().for_each(|&i| A.dealloc(parts[i], third));
+            let again = A.alloc(whole);
+            assert_eq!(again, all, "{order:?}");
+            A.dealloc(again, whole);
+        }
+    }
     // Refusals are null, not wrapped sums.
     for (size, align) in [(isize::MAX as usize - 7, 8), (1 << 40, 1 << 20)] {
         assert!(unsafe { A.alloc(Layout::from_size_align(size, align).unwrap()) }.is_null());

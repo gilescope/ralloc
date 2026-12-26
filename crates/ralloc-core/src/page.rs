@@ -481,7 +481,7 @@ pub struct Page {
     /// carved blocks reach it.
     ///
     /// Where nothing is carved short, and only there, [`HOLES`] keeps in this
-    /// byte which pairs of OS pages held an idle one at the last look.
+    /// byte how many blocks were live at the last look, roughly.
     pub lazy_end: u8,
     /// Owning heap's tag (`mi_heap_new_ex`) — survives abandonment so
     /// `mi_abandoned_visit_blocks` can filter (upstream stores it on the page
@@ -1119,13 +1119,6 @@ unsafe fn page_collect_impl<const SET_FLAG: bool>(page: *mut Page, flag: usize) 
         if (*page).free.is_null() {
             (*page).free = (*page).local_free;
             (*page).local_free = ptr::null_mut();
-            if ADDRESS_ORDER
-                && (*page).slice_count == 1
-                && ((*page).capacity - (*page).used) * SORT_SHARE >= (*page).capacity
-                && !(*page).free.is_null()
-            {
-                page_sort_free(page);
-            }
             if !(*page).free.is_null() {
                 // Recycled blocks are not zero.
                 (*page).free_is_zero = false;
@@ -1777,13 +1770,79 @@ pub const ADDRESS_ORDER: bool = !cfg!(feature = "secure") && !cfg!(ra_small_prof
 /// the page is soon back for another sort.
 const SORT_SHARE: u32 = 4;
 
+/// Blocks sorted at a time, which bounds what one allocation can pay.
+const SORT_MOST: usize = 1024;
+
+/// [`page_collect`] for a caller about to allocate from the page: blocks that
+/// the owner freed come up in address order if the page is empty enough.
+///
+/// # Safety
+/// As [`page_collect`].
+#[inline]
+pub unsafe fn page_collect_ordered(page: *mut Page) -> bool {
+    // SAFETY: forwarded contract.
+    unsafe {
+        let dry = (*page).free.is_null();
+        let stole = page_collect(page);
+        if ADDRESS_ORDER
+            && dry
+            && !stole
+            && (*page).slice_count == 1
+            && !(*page).free.is_null()
+            && ((*page).capacity - (*page).used) * SORT_SHARE >= (*page).capacity
+        {
+            page_sort_free(page);
+        }
+        stole
+    }
+}
+
+/// Whether other threads have freed blocks into this page that it has yet to
+/// collect.
+///
+/// # Safety
+/// `page` is a live page.
+#[inline]
+pub unsafe fn page_has_remote_frees(page: *mut Page) -> bool {
+    // SAFETY: per contract.
+    unsafe { (*page).xthread_free.load(Ordering::Acquire) & !XMASK != 0 }
+}
+
+/// Ask for the cache lines that hold the links of a small page's blocks. A walk
+/// down a cold list waits for each link in turn, some 70 ns a block; asked for
+/// together they overlap, and the program is about to use them anyway.
+///
+/// # Safety
+/// `page` is a live one-slice page.
+#[inline(always)]
+unsafe fn page_prefetch(page: *mut Page) {
+    // SAFETY: per contract; a prefetch has no effect but on speed.
+    unsafe {
+        let stride = (*page).block_size.max(64);
+        let end = (*page).capacity as usize * (*page).block_size;
+        let mut at = 0;
+        while at < end {
+            let line = (*page).area.wrapping_add(at);
+            #[cfg(target_arch = "x86_64")]
+            core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(line.cast());
+            #[cfg(all(target_arch = "aarch64", not(miri)))]
+            core::arch::asm!("prfm pldl1keep, [{}]", in(reg) line, options(nostack, readonly, preserves_flags));
+            let _ = line;
+            at += stride;
+        }
+    }
+}
+
 /// Put `free` in address order. Blocks come back in the order the program
 /// freed them, which on a worked heap is close to random, and what it
 /// allocates next is laid out in that order: a structure built in one go ends
 /// up shuffled over the page, and every later walk over it pays.
 ///
+/// Sorts the first [`SORT_MOST`] and leaves the rest for the next time.
+///
 /// # Safety
-/// `page` is a live one-slice page owned by the calling thread.
+/// `page` is a live one-slice page owned by the calling thread, and
+/// `local_free` is empty.
 #[inline(never)]
 unsafe fn page_sort_free(page: *mut Page) {
     // SAFETY: every block on the list starts at a multiple of `block_size`
@@ -1792,14 +1851,19 @@ unsafe fn page_sort_free(page: *mut Page) {
     unsafe {
         let area = (*page).area;
         let shift = (*page).block_size.trailing_zeros();
+        page_prefetch(page);
         let mut map = [0u64; crate::types::SEGMENT_SLICE_SIZE / 8 / 64];
         let last = map.len() - 1;
         let mut b = (*page).free;
-        while !b.is_null() {
+        debug_assert!((*page).local_free.is_null());
+        let mut left = SORT_MOST;
+        while !b.is_null() && left != 0 {
+            left -= 1;
             let g = (b.addr() - area.addr()) >> shift;
             map[(g / 64) & last] |= 1 << (g % 64);
             b = block_next(page, b);
         }
+        (*page).local_free = b;
         let words = ((crate::types::SEGMENT_SLICE_SIZE >> shift) / 64).max(1);
         let mut link = &raw mut (*page).free;
         for (w, &bits) in map[..words.min(last + 1)].iter().enumerate() {
@@ -1830,7 +1894,8 @@ pub const HOLES: bool = crate::OS_PAGES
 /// many blocks, whose links would be lost with it. So those blocks leave the
 /// free lists first, and `holes` remembers them.
 ///
-/// An OS page goes only if it was also idle at the last look, unless `force`.
+/// Does so at the second look in a row that finds as many blocks live, or at
+/// once if `force`.
 /// Returns how many went.
 ///
 /// # Safety
@@ -1851,6 +1916,14 @@ pub unsafe fn page_punch_holes(page: *mut Page, force: bool, decommits: bool) ->
         let holes = (*page).holes;
         debug_assert!((*page).slice_count == 1 && bsize < 2 * HOLE && capacity <= BLOCKS);
 
+        // The first look only notes how many blocks are live. If as many are at
+        // the second, the page has most likely been left alone.
+        let live = ((*page).used as u8) | 1;
+        if !force && (*page).lazy_end != live {
+            (*page).lazy_end = live;
+            return 0;
+        }
+        page_prefetch(page);
         let mut free = [0u64; BLOCKS / 64];
         let mut mark = |i: usize| free[(i / 64) % (BLOCKS / 64)] |= 1 << (i % 64);
         for head in [(*page).free, (*page).local_free] {
@@ -1880,44 +1953,38 @@ pub unsafe fn page_punch_holes(page: *mut Page, force: bool, decommits: bool) ->
                 idle |= 1 << k;
             }
         }
-        let mut go = 0u16;
-        let mut pairs = 0u8;
-        for k in 0..16 {
-            if idle & (1 << k) != 0 {
-                if force || (*page).lazy_end & (1 << (k / 2)) != 0 {
-                    go |= 1 << k;
-                } else {
-                    pairs |= 1 << (k / 2);
-                }
-            }
-        }
-        (*page).lazy_end = pairs;
+        let go = idle;
         if go == 0 {
             return 0;
         }
 
-        // Unlink before discarding, while the links still read true.
-        for list in [&raw mut (*page).free, &raw mut (*page).local_free] {
-            let mut head = ptr::null_mut();
-            let mut tail: *mut Block = ptr::null_mut();
-            let mut b = *list;
-            while !b.is_null() {
-                let next = block_next(page, b);
-                if go & (1 << ((b.addr() - area) / HOLE)) == 0 {
-                    if tail.is_null() {
-                        head = b;
-                    } else {
-                        block_set_next(page, tail, b);
-                    }
-                    tail = b;
+        // Link what stays afresh, in address order: the bitmap has it all, and
+        // no block in a page that goes may stay linked.
+        let gone = holes | go;
+        let mut tail: *mut Block = ptr::null_mut();
+        (*page).free = ptr::null_mut();
+        (*page).local_free = ptr::null_mut();
+        for (w, &bits) in free[..capacity.div_ceil(64)].iter().enumerate() {
+            let mut bits = bits;
+            while bits != 0 {
+                let i = w * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                if gone & (1 << (i * bsize / HOLE)) != 0 {
+                    continue;
                 }
-                b = next;
+                let b = (*page).area.add(i * bsize).cast::<Block>();
+                if tail.is_null() {
+                    (*page).free = b;
+                } else {
+                    block_set_next(page, tail, b);
+                }
+                tail = b;
             }
-            if !tail.is_null() {
-                block_set_next(page, tail, ptr::null_mut());
-            }
-            *list = head;
         }
+        if !tail.is_null() {
+            block_set_next(page, tail, ptr::null_mut());
+        }
+        (*page).free_is_zero = false;
         (*page).holes = holes | go;
         let mut left = go;
         while left != 0 {

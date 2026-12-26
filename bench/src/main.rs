@@ -407,32 +407,70 @@ fn locality(name: &str) {
     black_box(&old);
 }
 
-/// Worst pauses of one alloc-and-free pair, in microseconds of thread CPU time, over a sparse heap:
-/// `max p99.99`.
+/// How long single calls take, in thread CPU time: `max_us p99.99_us over20us` for each phase.
+///
+/// The phases: fill 128 MiB, random replacement on a heap that is 60% empty, free everything, and
+/// light work afterwards, which is when allocators tidy up.
 fn pauses() {
-    let mut rng = Rng(7);
-    let mut v: Vec<Option<Block>> = (0..1_000_000).map(|_| Some(Block::new(rng.size(4, 8)))).collect();
-    for b in &mut v {
-        if rng.below(10) < 6 {
-            *b = None;
-        }
-    }
     let now = || unsafe {
         let mut t: libc::timespec = std::mem::zeroed();
         libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t);
         t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
     };
     let mut took: Vec<u32> = Vec::with_capacity(4_000_000);
-    for _ in 0..4_000_000 {
-        let (i, size) = (rng.below(v.len()), rng.size(4, 8));
+    let report = |what: &str, took: &mut Vec<u32>| {
+        took.sort_unstable();
+        let n = took.len();
+        let us = |i: usize| took[i] as f64 / 1000.0;
+        let over = took.iter().filter(|&&t| t > 20_000).count();
+        print!("{what} {:.0} {:.1} {over}  ", us(n - 1), us(n - 1 - n / 10_000));
+        took.clear();
+    };
+    let mut rng = Rng(7);
+    let n = 1_000_000;
+    let mut v: Vec<Option<Block>> = (0..n).map(|_| None).collect();
+    for slot in &mut v {
+        let size = rng.size(4, 9);
         let t = now();
-        v[i] = None;
-        v[i] = Some(Block::new(size));
+        *slot = Some(Block::new(size));
         took.push((now() - t) as u32);
     }
-    took.sort_unstable();
-    let us = |i: usize| took[i] as f64 / 1000.0;
-    println!("{:.1} {:.1}", us(took.len() - 1), us(took.len() - took.len() / 10_000));
+    report("fill", &mut took);
+    for b in &mut v {
+        if rng.below(10) < 6 {
+            *b = None;
+        }
+    }
+    for _ in 0..3_000_000 {
+        let (i, size) = (rng.below(n), rng.size(4, 9));
+        let was = v[i].take();
+        let full = was.is_some() || rng.below(10) < 4;
+        let t = now();
+        drop(was);
+        if full {
+            v[i] = Some(Block::new(size));
+        }
+        took.push((now() - t) as u32);
+    }
+    report("sparse", &mut took);
+    for b in &mut v {
+        let b = b.take();
+        let t = now();
+        drop(b);
+        took.push((now() - t) as u32);
+    }
+    report("free", &mut took);
+    for i in 0..300_000 {
+        let size = rng.size(4, 9);
+        let t = now();
+        drop(Block::new(size));
+        took.push((now() - t) as u32);
+        if i % 1000 == 0 {
+            std::thread::sleep(Duration::from_millis(3));
+        }
+    }
+    report("after", &mut took);
+    println!();
 }
 
 fn main() {

@@ -25,6 +25,8 @@ Assumed non-goals for v1: C `malloc` ABI as a product, 32-bit, Windows, `no_std`
 | Breadth | worst single benchmark vs jemalloc | no more than 5% slower |
 | Footprint | RSS integrated over time (MiB·s) | no worse than jemalloc on geomean |
 | Return | RSS 1 s after freeing everything | within 10% of live + metadata |
+| Pauses | slowest calls, on a large sparse heap | p99.99 no worse than jemalloc; no work that grows with the heap |
+| Code size | the `z` feature on wasm | under 1 KB, at no cost to the general allocator |
 | Safety | theorems T1–T6 (section 5) | verified in CI, no unproved holes |
 
 mimalloc v3 is the stretch baseline. Beating jemalloc alone is no longer rare, so it is a weak claim by itself.

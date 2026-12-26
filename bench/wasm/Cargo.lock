@@ -140,6 +140,7 @@ name = "ralloc"
 version = "0.0.0"
 dependencies = [
  "ralloc-core",
+ "ralloc-tiny",
 ]
 
 [[package]]
@@ -222,7 +223,6 @@ dependencies = [
  "alloc_cat",
  "lol_alloc",
  "ralloc",
- "ralloc-tiny",
  "rlsf",
  "talc",
  "wasmalloc",

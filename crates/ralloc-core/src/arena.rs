@@ -82,6 +82,9 @@ pub struct Arena {
     /// When each pending chunk was returned, in wrapping milliseconds of
     /// `prim::clock_now` (as a free span's stamp in `segment`).
     freed_ms: [AtomicU32; MAX_CHUNKS],
+    /// How much of each pending chunk [`purge_step`] has given back. Written
+    /// only by the holder of the chunk's `used` bit.
+    purged_to: [AtomicU32; MAX_CHUNKS],
     /// Wrapping milliseconds at which the earliest pending chunk falls due; 0
     /// when none is pending.
     purge_due_ms: AtomicU32,
@@ -1049,6 +1052,7 @@ fn chunk_release_ex(
             let now = now_ms();
             for j in start..end {
                 (*a).freed_ms[j].store(now, Ordering::Relaxed);
+                (*a).purged_to[j].store(0, Ordering::Relaxed);
                 (*a).purge_pending[j / WORD_BITS].fetch_or(1 << (j % WORD_BITS), Ordering::AcqRel);
             }
             Some(now.wrapping_add(delay_ms()))
@@ -1073,27 +1077,92 @@ fn chunk_release_ex(
 /// Freed chunks that may stay resident until their time comes.
 const RESIDENT_CHUNKS: u32 = 1;
 
-/// Purge every pending chunk if more than [`RESIDENT_CHUNKS`] are waiting.
-/// Without it, a program that freed a lot and then went quiet kept it all.
-pub fn purge_excess() {
+/// Bytes given back at a time.
+const PURGE_STEP: usize = 64 << 10;
+
+/// Give back one [`PURGE_STEP`] of a chunk that has waited its time, or of any
+/// waiting chunk if more than [`RESIDENT_CHUNKS`] are: a program that freed a
+/// lot and then goes quiet would otherwise keep it all. Whether there was one.
+pub fn purge_step() -> bool {
     let count = ARENA_COUNT.load(Ordering::Acquire).min(MAX_ARENAS);
+    let mut found = None;
     let mut waiting = 0;
+    let mut now = 0;
     for arena in &ARENAS[..count] {
         let a = arena.load(Ordering::Acquire);
-        if a.is_null() {
-            continue;
-        }
         // SAFETY: arena descriptors are live for the process.
         unsafe {
+            if a.is_null() || (*a).purge_due_ms.load(Ordering::Acquire) == 0 {
+                continue;
+            }
             for w in 0..(*a).live_chunks().div_ceil(WORD_BITS) {
-                let free = !(*a).used[w].load(Ordering::Acquire);
-                waiting += ((*a).purge_pending[w].load(Ordering::Acquire) & free).count_ones();
+                let mut pend = (*a).purge_pending[w].load(Ordering::Acquire)
+                    & !(*a).used[w].load(Ordering::Acquire);
+                while pend != 0 {
+                    let j = w * WORD_BITS + pend.trailing_zeros() as usize;
+                    pend &= pend - 1;
+                    waiting += 1;
+                    if now == 0 {
+                        now = now_ms();
+                    }
+                    let begun = (*a).purged_to[j].load(Ordering::Relaxed) != 0;
+                    let due =
+                        now.wrapping_sub((*a).freed_ms[j].load(Ordering::Relaxed)) >= delay_ms();
+                    if found.is_none() || begun || due {
+                        found = Some((a, j, begun || due));
+                    }
+                }
             }
         }
     }
-    if waiting > RESIDENT_CHUNKS {
-        purge_due(true);
+    let Some((a, j, due)) = found else {
+        return false;
+    };
+    if !due && waiting <= RESIDENT_CHUNKS {
+        return false;
     }
+    let (w, m): (usize, BitWord) = (j / WORD_BITS, 1 << (j % WORD_BITS));
+    // SAFETY: as in `purge_due`: the chunk is free, and held through its
+    // `used` bit while it is touched. Between steps a tenant may take it: what
+    // was given back reads as zeros, and its bits still say it is committed
+    // and dirty.
+    unsafe {
+        if (*a).used[w].fetch_or(m, Ordering::AcqRel) & m != 0 {
+            return true; // taken meanwhile
+        }
+        if (*a).purge_pending[w].load(Ordering::Acquire) & m != 0 {
+            let decommits = crate::options::is_enabled(5); // purge_decommits
+            let from = (*a).purged_to[j].load(Ordering::Relaxed) as usize;
+            let step = if cfg!(windows) {
+                SEGMENT_SIZE
+            } else {
+                PURGE_STEP
+            };
+            let ok = os::purge((*a).base.add(j * SEGMENT_SIZE + from), step, decommits).is_ok();
+            if from + step < SEGMENT_SIZE {
+                (*a).purged_to[j].store((from + step) as u32, Ordering::Relaxed);
+            } else {
+                if ok && decommits {
+                    (*a).committed[w].fetch_and(!m, Ordering::AcqRel);
+                    (*a).part[j].store(0, Ordering::Relaxed);
+                }
+                (*a).purge_pending[w].fetch_and(!m, Ordering::AcqRel);
+            }
+        }
+        (*a).used[w].fetch_and(!m, Ordering::AcqRel);
+    }
+    true
+}
+
+/// Whether a chunk may be waiting for [`purge_step`].
+#[inline]
+pub fn purge_waiting() -> bool {
+    let count = ARENA_COUNT.load(Ordering::Acquire).min(MAX_ARENAS);
+    ARENAS[..count].iter().any(|a| {
+        let a = a.load(Ordering::Acquire);
+        // SAFETY: arena descriptors are live for the process.
+        !a.is_null() && unsafe { (*a).purge_due_ms.load(Ordering::Acquire) != 0 }
+    })
 }
 
 /// Purge the chunks returned under a positive `purge_delay` that have stayed

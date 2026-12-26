@@ -33,9 +33,6 @@ mod bump {
     #[global_allocator]
     static A: Bump = Bump;
 }
-#[cfg(feature = "tiny")]
-#[global_allocator]
-static A: ralloc_tiny::RallocTiny = ralloc_tiny::RallocTiny::new();
 #[cfg(feature = "ralloc")]
 #[global_allocator]
 static A: ralloc::Ralloc = ralloc::Ralloc;
