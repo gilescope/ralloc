@@ -197,6 +197,11 @@ const STEP_QUIET: u64 = 40_000;
 /// Nanoseconds that frees go without looking for memory to give back, once
 /// there was none.
 const PAY_REST: u64 = 1_000_000;
+/// Frees of large blocks that do not look at the clock after a free that found
+/// the rest still going on, so only in a program that frees spans within
+/// [`PAY_REST`] of each other. Not slabs: they are freed less often than their
+/// blocks, and an idle process kept 6% more memory when they skipped too.
+const PAY_SKIP: u8 = 7;
 /// Purges in one step, at most.
 const STEPS: usize = 16;
 
@@ -307,6 +312,8 @@ pub struct Heap {
     pub sweep_next: u64,
     /// When [`Heap::pay_back`] looks again, after it found nothing.
     pub pay_next: u64,
+    /// Frees of large blocks to go without a look at the clock ([`PAY_SKIP`]).
+    pub pay_skip: u8,
     /// How long the step under way may take.
     pub sweep_step: u64,
     /// Whether a sweep is under way.
@@ -416,6 +423,7 @@ impl Heap {
             purge_next: 0,
             sweep_next: 0,
             pay_next: 0,
+            pay_skip: 0,
             sweep_step: STEP,
             sweeping: false,
             sweep_bin: 1,
@@ -2834,7 +2842,14 @@ impl Heap {
         // SAFETY: forwarded contract.
         unsafe {
             // One clock read serves the span's stamp and the step after it.
-            let now = (crate::OS_PAGES && !self.exiting).then(crate::prim::clock_now);
+            let now = if !crate::OS_PAGES || self.exiting {
+                None
+            } else if self.pay_skip != 0 && (*pg).bin == BIN_HUGE as u8 {
+                self.pay_skip -= 1;
+                Some(0)
+            } else {
+                Some(crate::prim::clock_now())
+            };
             // span_free_at coalesces, then purges the merged span if the
             // delay is 0, and reports whether it did.
             self.stats.purges += span_free_at(seg, pg, now) as u64;
@@ -2874,10 +2889,10 @@ impl Heap {
     /// Owner thread.
     #[inline]
     unsafe fn pay_back(&mut self, now: Option<u64>) {
-        if let Some(now) = now
-            && now >= self.pay_next
-            && (self.purge_next != 0 || crate::arena::purge_waiting())
-        {
+        let Some(now @ 1..) = now else { return };
+        if now < self.pay_next {
+            self.pay_skip = PAY_SKIP;
+        } else if self.purge_next != 0 || crate::arena::purge_waiting() {
             self.sweep_step = STEP;
             // SAFETY: per contract.
             if !unsafe { self.give_back(now) } {

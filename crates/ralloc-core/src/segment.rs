@@ -1614,7 +1614,8 @@ pub unsafe fn span_grow(seg: *mut Segment, page: *mut Page, bytes: usize) -> boo
 /// `now` is an exact `prim::clock_now`, which the span is stamped with: a
 /// coarse clock runs behind, and a span stamped by one looks older than it is
 /// and is purged just before it is reused. The caller reads it, because it
-/// needs the time as well.
+/// needs the time as well. `Some(0)` is for a caller that did not look: the
+/// span is stamped by the first pass that finds it, late but never early.
 ///
 /// `None` is for a heap that is being torn down: the span is not stamped or
 /// scheduled for a delayed purge (`purge_delay = 0` still purges at once).
@@ -1791,8 +1792,7 @@ pub unsafe fn span_free_at(seg: *mut Segment, page: *mut Page, now: Option<u64>)
 /// no reader looks at while the span is free (every reader runs on a live
 /// page, and a span taken from the free list has it re-initialised), so
 /// `Page` keeps its 88 bytes. A free span whose slot was never stamped reads
-/// 0: free since long ago, the right answer for a span freed while purging
-/// was off.
+/// 0, and the first look at it stamps it.
 #[inline]
 fn now_ms(now_ns: u64) -> u32 {
     (now_ns / 1_000_000) as u32
@@ -1852,6 +1852,9 @@ pub unsafe fn purge_aged(seg: *mut Segment, now: u64, min_age_ms: u32) -> usize 
         while !s.is_null() {
             let len = (*s).slice_count as usize;
             if (!(*s).purged || (*s).partly) && len >= PURGE_MIN_SLICES {
+                if (*s).capacity == 0 {
+                    (*s).capacity = now.max(1);
+                }
                 let area = page_area(seg, page_index(seg, s));
                 // Strictly older: stamps are whole milliseconds, and a span
                 // freed in the millisecond of the last look was freed after it.
@@ -1917,6 +1920,9 @@ unsafe fn purge_candidates(seg: *mut Segment, now: Option<u64>) -> usize {
         while !s.is_null() {
             let len = (*s).slice_count as usize;
             if (!(*s).purged || (*s).partly) && len >= PURGE_MIN_SLICES {
+                if let (Some(t), 0) = (now, (*s).capacity) {
+                    (*s).capacity = now_ms(t).max(1);
+                }
                 // Milliseconds this span must still wait; none when forced.
                 let wait = now.map_or(0, |t| {
                     delay.saturating_sub(now_ms(t).wrapping_sub((*s).capacity))
@@ -4506,7 +4512,9 @@ mod commit_footprint_tests {
         std::thread::sleep(std::time::Duration::from_millis(60));
         // Other work, with nothing large in it and no collect.
         let mut most = 0;
-        for _ in 0..200 {
+        let start = std::time::Instant::now();
+        // The first look may only stamp the span, and a later one purge it.
+        while stats().purges - before < 24 && start.elapsed().as_secs() < 2 {
             let blocks: [_; 256] = core::array::from_fn(|_| malloc(3_333));
             for p in blocks {
                 assert!(!p.is_null());
