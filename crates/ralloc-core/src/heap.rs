@@ -21,7 +21,7 @@ use crate::page::{
     page_collect_and_set_flag, page_extend, page_pop, page_push_local, page_set_flag, pflags,
 };
 use crate::segment::{
-    self, Segment, SegmentKind, huge_free, page_area, segment_of, span_alloc, span_free,
+    self, Segment, SegmentKind, huge_free, page_area, segment_of, span_alloc, span_free_at,
 };
 use crate::types::{
     BIN_FULL, BIN_HUGE, LARGE_OBJ_SIZE_MAX, MEDIUM_OBJ_SIZE_MAX, MEDIUM_PAGE_SLICES,
@@ -2153,7 +2153,7 @@ impl Heap {
     /// [`collect_for_teardown`](Self::collect_for_teardown) for a heap whose
     /// THREAD is ending: every segment it keeps is next freed whole or
     /// abandoned, so its freed spans are not scheduled for a delayed purge
-    /// (`segment::span_free_unscheduled`).
+    /// (`segment::span_free_at`).
     ///
     /// # Safety
     /// As [`collect`](Self::collect).
@@ -2819,13 +2819,11 @@ impl Heap {
     unsafe fn retire_span(&mut self, seg: *mut Segment, pg: *mut Page) -> bool {
         // SAFETY: forwarded contract.
         unsafe {
-            // span_free coalesces, then purges the merged span (the RSS
-            // lever) and reports whether it did.
-            self.stats.purges += if self.exiting {
-                segment::span_free_unscheduled(seg, pg)
-            } else {
-                span_free(seg, pg)
-            } as u64;
+            // One clock read serves the span's stamp and the step after it.
+            let now = (crate::OS_PAGES && !self.exiting).then(crate::prim::clock_now);
+            // span_free_at coalesces, then purges the merged span if the
+            // delay is 0, and reports whether it did.
+            self.stats.purges += span_free_at(seg, pg, now) as u64;
             self.stats.pages_retired += 1;
             // A purge candidate is waiting in `seg`: remember when it is due.
             let due = (*seg).purge_expire;
@@ -2844,31 +2842,28 @@ impl Heap {
                     // rightful owner will retire it.
                     let _ = segment::segment_free(seg);
                     self.stats.segments_freed += 1;
-                    self.pay_back();
+                    self.pay_back(now);
                     return false; // RELEASED — `seg` is unmapped from here
                 }
             }
-            self.pay_back();
+            self.pay_back(now);
             true
         }
     }
 
     /// A step of [`Heap::give_back`] for a page's worth of memory just freed,
     /// so that a program that frees a lot gives it back as it goes, and none
-    /// of its calls gets the bill for the rest.
+    /// of its calls gets the bill for the rest. `now` is `None` at thread exit,
+    /// which owes nothing.
     ///
     /// # Safety
     /// Owner thread.
     #[inline]
-    unsafe fn pay_back(&mut self) {
-        if crate::OS_PAGES
-            && !self.exiting
+    unsafe fn pay_back(&mut self, now: Option<u64>) {
+        if let Some(now) = now
+            && now >= self.pay_next
             && (self.purge_next != 0 || crate::arena::purge_waiting())
         {
-            let now = crate::prim::clock_now();
-            if now < self.pay_next {
-                return;
-            }
             self.sweep_step = STEP;
             // SAFETY: per contract.
             if !unsafe { self.give_back(now) } {

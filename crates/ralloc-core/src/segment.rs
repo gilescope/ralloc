@@ -1610,41 +1610,25 @@ pub unsafe fn span_grow(seg: *mut Segment, page: *mut Page, bytes: usize) -> boo
 /// (caught by the spans G1c gate, 2026-08-05).
 /// The page must already be unlinked from heap queues.
 ///
+/// `now` is an exact `prim::clock_now`, which the span is stamped with: a
+/// coarse clock runs behind, and a span stamped by one looks older than it is
+/// and is purged just before it is reused. The caller reads it, because it
+/// needs the time as well.
+///
+/// `None` is for a heap that is being torn down: the span is not stamped or
+/// scheduled for a delayed purge (`purge_delay = 0` still purges at once).
+/// The dying thread's segment is next either freed whole, its chunk going
+/// back to the arena on a delay of its own, or abandoned, and an abandoned
+/// segment's free spans are all purged as it is published
+/// ([`purge_free_spans`]).
+///
 /// Returns how many spans were purged back to the OS: the freed one under
-/// `purge_delay = 0`, or every due candidate when a positive delay had
-/// expired ([`schedule_purge`]).
+/// `purge_delay = 0`, else none.
 ///
 /// # Safety
 /// `page` must be a live span-start of `seg` with no live blocks, under the
 /// heap lock.
-pub unsafe fn span_free(seg: *mut Segment, page: *mut Page) -> usize {
-    // SAFETY: forwarded contract.
-    unsafe { span_free_impl::<true>(seg, page) }
-}
-
-/// [`span_free`] for a heap that is being torn down: a freed span is not
-/// stamped or scheduled for a delayed purge (`purge_delay = 0` still purges
-/// at once). The dying thread's segment is next either freed whole, its
-/// chunk going back to the arena on a delay of its own, or abandoned, and an
-/// abandoned segment's free spans are all purged as it is published
-/// ([`purge_free_spans`]). The schedule bought nothing in either case, and
-/// cost a clock read per coalesced span plus a forced pass that purged them
-/// one by one (the short-lived-threads probe: four clock reads and two
-/// `madvise` a thread).
-///
-/// # Safety
-/// As [`span_free`].
-pub unsafe fn span_free_unscheduled(seg: *mut Segment, page: *mut Page) -> usize {
-    // SAFETY: forwarded contract.
-    unsafe { span_free_impl::<false>(seg, page) }
-}
-
-/// The body of [`span_free`] and [`span_free_unscheduled`].
-///
-/// # Safety
-/// As [`span_free`].
-#[inline(always)]
-unsafe fn span_free_impl<const SCHEDULE: bool>(seg: *mut Segment, page: *mut Page) -> usize {
+pub unsafe fn span_free_at(seg: *mut Segment, page: *mut Page, now: Option<u64>) -> usize {
     // SAFETY: caller contract — seg is live under the owner.
     unsafe { debug_validate_segment(seg, "span_free:enter") };
     // SAFETY: heap lock held; boundary reads follow the span invariants.
@@ -1783,8 +1767,18 @@ unsafe fn span_free_impl<const SCHEDULE: bool>(seg: *mut Segment, page: *mut Pag
             (*head).partly = true;
             (*seg).purged_any = true;
         }
-        if SCHEDULE && crate::OS_PAGES && delay > 0 {
-            return schedule_purge(seg, head, delay as u64);
+        if let Some(now) = now
+            && crate::OS_PAGES
+            && delay > 0
+        {
+            // Stamp when, and start the segment's deadline if none is running.
+            // Whatever is overdue, the heap gives back a step at a time.
+            (*head).capacity = now_ms(now);
+            if (*seg).purge_expire == 0 {
+                (*seg).purge_expire = now
+                    .saturating_add((delay as u64).saturating_mul(1_000_000))
+                    .max(1);
+            }
         }
         0
     }
@@ -1809,36 +1803,14 @@ pub fn delay_ms() -> u32 {
     crate::options::get(15).clamp(0, i64::from(u32::MAX / 2)) as u32
 }
 
-/// The purge candidate whose first slot is `head` was just freed under a positive
-/// `purge_delay` of `delay_ms`: stamp when, then start the segment's deadline
-/// if none is running, or, if it has passed, purge the candidates that are
-/// due. Returns how many spans were purged.
-///
-/// Only a span that has stayed free for the whole delay is purged, so the one
-/// just freed never is: a loop that frees and re-allocates a span within the
-/// delay never refaults it, however long the loop runs.
+/// [`span_free_at`] the present time.
 ///
 /// # Safety
-/// `seg` is a live Normal segment under its owner; `head` a free span start in it.
-#[cold]
-unsafe fn schedule_purge(seg: *mut Segment, head: *mut Page, delay_ms: u64) -> usize {
-    let now = crate::prim::clock_now();
-    // SAFETY: caller contract.
-    unsafe {
-        (*head).capacity = now_ms(now);
-        let exp = (*seg).purge_expire;
-        if exp == 0 {
-            (*seg).purge_expire = now
-                .saturating_add(delay_ms.saturating_mul(1_000_000))
-                .max(1);
-            0
-        } else if now >= exp {
-            // Overdue: the heap gives these back a step at a time.
-            0
-        } else {
-            0
-        }
-    }
+/// As [`span_free_at`].
+#[cfg(test)]
+unsafe fn span_free(seg: *mut Segment, page: *mut Page) -> usize {
+    // SAFETY: forwarded contract.
+    unsafe { span_free_at(seg, page, Some(crate::prim::clock_now())) }
 }
 
 /// Purge `seg`'s due candidates if its deadline has passed at `now`, or all

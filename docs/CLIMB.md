@@ -108,6 +108,27 @@ Across the suite: 0.71x jemalloc's CPU time (core), against 0.75 for step 3, 0.8
 
 Allocator machine code in a native release binary: 51.4 KB before, 48.1 KB after.
 
+## Step 5: one clock read, and four ideas dropped
+
+A freed span used to read the clock twice, once to stamp it and once to decide whether a step of tidying was due. One read now does both, and the two compiled copies of the span-free code are one.
+
+- `large`: 5% less CPU time (median of 40 shuffled runs, 54.3 against 57.6 ms) and 2.8% fewer instructions. Other loads are level.
+- Code: 47.6 KB, from 48.3 KB.
+- Pauses and memory return are unchanged. All five feature modes pass.
+
+Tried and dropped:
+
+| idea | result |
+|---|---|
+| Coarse clock for the time a span was freed | Runs up to several ms behind, so spans looked too old and were purged just before reuse. A test caught it, and an idle process kept more memory (mean 175 MiB against 131). |
+| Coarse clock only for the "is a step due" check | No faster, and idle memory worse (168 against 131). |
+| Looking at 8, 16 or 32 spans, not 64 | No clear difference in speed or memory. |
+| Medium slabs of 256 KiB, not 512 | 2 MiB less at peak on `medium`, but about 14% slower. |
+
+**Correction: `vec_grow` is level with jemalloc**, not 24% behind. Over 40 shuffled runs: best 50 ms against 52, median 65 against 61. The allocator is about 1% of that load; the rest is `Vec::push` and `memcpy`.
+
+`large` is still about 1.5x yimalloc's CPU time. The clock and the span search are not the reason. Page faults may be: 8,565 against 6,206.
+
 ## `z`: small code for WebAssembly
 
 `ralloc` with the `z` feature is a separate small allocator, `ralloc-tiny`, under the same `Ralloc` name. The general one is unchanged by it. It needs no block headers, because Rust passes sizes back on free.
@@ -129,10 +150,9 @@ Bytes added to a module over an allocator that never frees (`opt-level = "z"`, `
 
 ## Next
 
-1. **`vec_grow`**: 24% behind jemalloc.
-2. **`large` and `medium`**: yimalloc is 1.8x faster on the first and uses half the memory on both.
-3. **Less code.** 48 KB of machine code, and 14,500 lines of source to verify. Look for whole features a Rust-only allocator can drop.
-4. **`larson`**: 16 MiB at peak against yimalloc's 6.
-5. **Idle processes.** Needs a background thread, which is a decision for Giles.
-6. **A real machine:** 8 or more cores, `perf`, and hugepages. Giving back 4 KiB pages may break up huge pages; untested here.
-7. **Miri and loom**, then the first proofs. `ralloc-tiny` is about 200 lines and would be a good first target for Verus.
+1. **`large` and `medium`**: yimalloc uses less CPU on the first, and less memory on both. Next idea: find where the extra page faults come from.
+2. **Less code.** 47.6 KB of machine code, and 14,500 lines of source to verify. Look for whole features a Rust-only allocator can drop.
+3. **`larson`**: 16 MiB at peak against yimalloc's 6.
+4. **Idle processes.** Needs a background thread, which is a decision for Giles.
+5. **A real machine:** 8 or more cores, `perf`, and hugepages. Giving back 4 KiB pages may break up huge pages; untested here.
+6. **Miri and loom**, then the first proofs. `ralloc-tiny` is about 200 lines and would be a good first target for Verus.
