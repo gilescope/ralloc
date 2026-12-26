@@ -171,6 +171,37 @@ The price:
 
 Pauses and memory return are level with step 6, and all five feature modes pass. One older test read the last byte of a freed block, which now shares an OS page with the next block, and was changed to read the last whole page.
 
+## Step 8: fewer clock reads for large blocks, and giving them back
+
+**Clock.** Each free of a large block read the clock, 12% of `large`. In a run of frees less than 1 ms apart, one in eight now does. A span freed without a look is stamped by the first pass that finds it: late, which is safe, and never early, which step 5 showed is not.
+
+**Large blocks came back late.** New measurements (`rss_big_*`) free 226 MiB of blocks of 64 KiB to 2 MiB. After 1.5 s ralloc still had all of it, and it took up to 5 s to start. The frees all fell within the 1 ms rest after the first, and light work seldom reaches the slow path. Now, when a segment empties, the rest ends and a sweep is due. A program that took a segment within the last 10 ms is taken to be cycling, and is left alone.
+
+MiB left 1.5 s after freeing 226 MiB of large blocks:
+
+| | step 7 | step 8 | jemalloc | mimalloc | yimalloc |
+|---|---|---|---|---|---|
+| all, light work | 226 | **4** | 153 | 249 | 117 |
+| all, then idle | 226 | 226 | 153 | 249 | 116 |
+| 95% at random, light work | 226 | 226 | 185 | – | 129 |
+
+The last row falls to 17 MiB by 5 s. The middle one stays: a process that stops dead makes no call to do the work in.
+
+**Speed.** `large` is about 8% faster (median of 40 shuffled runs, 39.6 against 43.1 ms; yimalloc 31.2). Across the suite 0.66x jemalloc, level with step 7. `paged` is no slower, and pauses are level over 14 shuffled runs. The code grew by about 350 bytes. All five feature modes pass.
+
+Tried and dropped:
+
+| idea | result |
+|---|---|
+| Setting a new page's flag without a locked exchange | No faster. The profile showed the lock waiting for earlier cache misses, which then wait elsewhere. |
+| Skipping the clock for slabs too | Idle memory 6% worse over 40 runs. |
+| Giving back at once whenever a segment empties | An idle process fell from 226 to 117 MiB, but `frames`, which takes and drops 96 MiB in a loop, took 98 ms and not 44. |
+| Free spans binned by size | Not built. After step 6 the search is 10% of `large`. |
+
+`frames`, median ms: ralloc 44, mimalloc 34, jemalloc 433, yimalloc 1,475.
+
+*Two measurements changed in this step. `rss_idle` now times each free, which slows the loop enough for ralloc to keep pace: 71 MiB, for step 7 as well, where the older figures say 115 to 135. And the program that `codesize.sh` measures now makes page-aligned allocations: step 7 is 49.0 KB by that measure, and step 8 is 49.4.*
+
 ## `z`: small code for WebAssembly
 
 `ralloc` with the `z` feature is a separate small allocator, `ralloc-tiny`, under the same `Ralloc` name. The general one is unchanged by it. It needs no block headers, because Rust passes sizes back on free.
@@ -192,10 +223,10 @@ Bytes added to a module over an allocator that never frees (`opt-level = "z"`, `
 
 ## Next
 
-1. **`large`**: 1.4x yimalloc, which keeps freed blocks in bins by size.
-2. **`medium`**: twice yimalloc's peak memory.
-3. **Less code.** 47.8 KB of machine code, and 14,500 lines of source to verify. Look for whole features a Rust-only allocator can drop.
-4. **`larson`**: 16 MiB at peak against yimalloc's 6.
-5. **Idle processes.** Needs a background thread, which is a decision for Giles.
+1. **Idle processes.** One that stops dead after freeing large blocks keeps them all. Needs a background thread, which is a decision for Giles.
+2. **`medium` and `larson` at peak**: 24 MiB against yimalloc's 12, and 16 against 6.
+3. **`large`**: 1.3x yimalloc.
+4. **Large blocks freed at random** take up to 5 s to start going back.
+5. **Less code.** 49.4 KB of machine code, and 14,500 lines of source to verify. Look for whole features a Rust-only allocator can drop.
 6. **A real machine:** 8 or more cores, `perf`, and hugepages. Giving back 4 KiB pages may break up huge pages; untested here.
 7. **Miri and loom**, then the first proofs. `ralloc-tiny` is about 200 lines and would be a good first target for Verus.

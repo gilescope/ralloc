@@ -173,6 +173,18 @@ fn run(name: &str) -> usize {
             }
             3_000_000
         }
+        // Take and drop 96 MiB of 1 MiB buffers, again and again, writing every page.
+        "frames" => {
+            for _ in 0..60 {
+                let v: Vec<Block> = (0..96).map(|_| Block::new(1 << 20)).collect();
+                for b in &v {
+                    for o in (0..b.1 - 1).step_by(4096) {
+                        unsafe { b.0.add(o).write(b.1 as u8) };
+                    }
+                }
+            }
+            60 * 96
+        }
         "vec_grow" => {
             let n = 1_500;
             for _ in 0..n {
@@ -270,6 +282,7 @@ fn run(name: &str) -> usize {
 }
 
 /// RSS in KiB at rest: before, live, right after freeing, and 1.5 s later with a trickle of work or none.
+/// Then the KiB still in use, and the longest single free in microseconds.
 fn memory(name: &str) {
     let mut rng = Rng(42);
     let base = rss_kib();
@@ -282,11 +295,13 @@ fn memory(name: &str) {
         v.push(Some(b));
     }
     let live = rss_kib();
-    let mut kept = 0;
+    let (mut kept, mut worst) = (0, 0);
     let keep_one_in = if name.ends_with("_all") || name.ends_with("_idle") { usize::MAX } else { 20 };
     for slot in &mut v {
         if keep_one_in == usize::MAX || rng.below(keep_one_in) != 0 {
+            let t = Instant::now();
             *slot = None;
+            worst = worst.max(t.elapsed().as_micros());
         } else {
             kept += slot.as_ref().unwrap().1 / 1024;
         }
@@ -304,7 +319,7 @@ fn memory(name: &str) {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
-    println!("{} {} {} {} {}", base, live, freed, rss_kib(), kept);
+    println!("{base} {live} {freed} {} {kept} {worst}", rss_kib());
 }
 
 /// Locality: what the allocator's placement costs the program afterwards.

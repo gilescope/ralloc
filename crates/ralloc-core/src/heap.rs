@@ -192,7 +192,7 @@ const SWEEP_SHARE: u64 = 20;
 const SWEEP_CREDIT: u64 = 20_000_000;
 /// Nanoseconds after which a step takes on nothing more.
 const STEP: u64 = 6_000;
-/// The same in a program that makes few calls.
+/// The same in a program that makes few calls, and for the free of a large block.
 const STEP_QUIET: u64 = 40_000;
 /// Nanoseconds that frees go without looking for memory to give back, once
 /// there was none.
@@ -312,6 +312,8 @@ pub struct Heap {
     pub sweep_next: u64,
     /// When [`Heap::pay_back`] looks again, after it found nothing.
     pub pay_next: u64,
+    /// When this heap last took a segment.
+    pub segment_taken: u64,
     /// Frees of large blocks to go without a look at the clock ([`PAY_SKIP`]).
     pub pay_skip: u8,
     /// How long the step under way may take.
@@ -423,6 +425,7 @@ impl Heap {
             purge_next: 0,
             sweep_next: 0,
             pay_next: 0,
+            segment_taken: 0,
             pay_skip: 0,
             sweep_step: STEP,
             sweeping: false,
@@ -1645,6 +1648,9 @@ impl Heap {
             #[cfg(ra_shared_light_heap)]
             crate::shared_light::stamp_if_shared(self, seg);
             self.stats.segments += 1;
+            if crate::OS_PAGES {
+                self.segment_taken = crate::prim::clock_now();
+            }
             // Last, so that older segments are filled first and the newest are
             // the ones that empty out and can be released.
             let mut link = &raw mut self.segments;
@@ -2841,10 +2847,11 @@ impl Heap {
     unsafe fn retire_span(&mut self, seg: *mut Segment, pg: *mut Page) -> bool {
         // SAFETY: forwarded contract.
         unsafe {
+            let large = (*pg).bin == BIN_HUGE as u8;
             // One clock read serves the span's stamp and the step after it.
             let now = if !crate::OS_PAGES || self.exiting {
                 None
-            } else if self.pay_skip != 0 && (*pg).bin == BIN_HUGE as u8 {
+            } else if self.pay_skip != 0 && large {
                 self.pay_skip -= 1;
                 Some(0)
             } else {
@@ -2871,29 +2878,55 @@ impl Heap {
                     // rightful owner will retire it.
                     let _ = segment::segment_free(seg);
                     self.stats.segments_freed += 1;
-                    self.pay_back(now);
+                    if now.is_some() {
+                        self.segment_released();
+                    }
+                    self.pay_back(now, large);
                     return false; // RELEASED — `seg` is unmapped from here
                 }
             }
-            self.pay_back(now);
+            self.pay_back(now, large);
             true
+        }
+    }
+
+    /// A segment emptied and went back to its arena, where there may now be
+    /// more than is worth keeping. A program that drops all it has does so
+    /// within one [`PAY_REST`], and then may make few calls. So end the rest,
+    /// and sweep soon.
+    ///
+    /// But not in one that took a segment within the purge delay: it drops
+    /// memory to take it again (a frame, a request), and would fault it all
+    /// back in. Its rest stands, and the sweep waits out the delay.
+    #[cold]
+    fn segment_released(&mut self) {
+        let now = crate::prim::clock_now();
+        let delay = u64::from(segment::delay_ms()) * 1_000_000;
+        self.generic_countdown = 0;
+        if now.saturating_sub(self.segment_taken) >= delay {
+            self.pay_next = 0;
+            self.pay_skip = 0;
+            self.sweep_next = now;
+        } else {
+            self.sweep_next = now + delay;
         }
     }
 
     /// A step of [`Heap::give_back`] for a page's worth of memory just freed,
     /// so that a program that frees a lot gives it back as it goes, and none
     /// of its calls gets the bill for the rest. `now` is `None` at thread exit,
-    /// which owes nothing.
+    /// which owes nothing. A `large` block takes a longer step: there is one free
+    /// for up to 32 MiB of it.
     ///
     /// # Safety
     /// Owner thread.
     #[inline]
-    unsafe fn pay_back(&mut self, now: Option<u64>) {
+    unsafe fn pay_back(&mut self, now: Option<u64>, large: bool) {
         let Some(now @ 1..) = now else { return };
         if now < self.pay_next {
             self.pay_skip = PAY_SKIP;
         } else if self.purge_next != 0 || crate::arena::purge_waiting() {
-            self.sweep_step = STEP;
+            self.sweep_step = if large { STEP_QUIET } else { STEP };
             // SAFETY: per contract.
             if !unsafe { self.give_back(now) } {
                 self.pay_next = now + PAY_REST;
