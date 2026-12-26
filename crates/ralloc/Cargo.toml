@@ -1,0 +1,23 @@
+[package]
+name = "ralloc"
+description = "A fast pure-Rust global allocator that gives memory back."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+rusty_alloc = { package = "ralloc-core", path = "../ralloc-core", default-features = false }
+
+[features]
+default = ["std"]
+std = ["rusty_alloc/std"]
+debug_checks = ["rusty_alloc/debug_checks"]
+profile = ["rusty_alloc/profile"]
+secure = ["rusty_alloc/secure"]
+allocator-api = []
+
+[lints]
+workspace = true

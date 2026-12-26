@@ -1,0 +1,42 @@
+[package]
+name = "ralloc-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+# Exactly one allocator feature per build; none means the system allocator.
+[features]
+jemalloc = ["dep:tikv-jemallocator"]
+mimalloc = ["dep:mimalloc"]
+snmalloc = ["dep:snmalloc-rs"]
+rimalloc = ["dep:rimalloc"]
+yimalloc = ["dep:yimalloc"]
+rusty = ["dep:rusty_alloc-api"]
+psrusty = ["dep:ps-rusty_alloc"]
+allox = ["dep:allox"]
+rsn = ["dep:rallocator"]
+rmi = ["dep:rallocator"]
+ralloc = ["dep:ralloc"]
+sefer = ["dep:sefer-alloc"]
+
+[dependencies]
+libc = "0.2"
+tikv-jemallocator = { version = "0.8", optional = true }
+mimalloc = { version = "3", optional = true }
+snmalloc-rs = { version = "0.7", optional = true }
+rimalloc = { git = "https://github.com/moggedhedien/rimalloc", rev = "6a5ba94", optional = true }
+yimalloc = { git = "https://github.com/helloyigoza/yimalloc", rev = "7509c9a", optional = true }
+rusty_alloc-api = { version = "2.7", optional = true }
+ps-rusty_alloc = { git = "https://github.com/pathscale/ps-rusty_alloc", rev = "1ed6106", optional = true }
+allox = { git = "https://github.com/Nciibi/allox", rev = "9a13d60", optional = true }
+rallocator = { version = "0.6", optional = true }
+sefer-alloc = { version = "0.2", features = ["production"], optional = true }
+
+ralloc = { path = "../crates/ralloc", optional = true }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
