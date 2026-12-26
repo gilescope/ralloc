@@ -40,7 +40,7 @@ static A: sefer_alloc::SeferAlloc = sefer_alloc::SeferAlloc::new();
 
 #[cfg(feature = "ralloc")]
 #[global_allocator]
-static A: ralloc::RustyAlloc = ralloc::RustyAlloc;
+static A: ralloc::Ralloc = ralloc::Ralloc;
 
 struct Rng(u64);
 impl Rng {

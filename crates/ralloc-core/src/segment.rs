@@ -794,6 +794,17 @@ pub unsafe fn segment_free(seg: *mut Segment) -> Result<(), PrimError> {
     // and a segment claimed again inside the window refaults nothing. Under
     // `0` its spans were purged as they were freed; under `< 0` nothing is.
     let pending = crate::OS_PAGES && crate::options::get(15) > 0;
+    /// Keeps the chunks that wait for the clock few: nothing may run again
+    /// to see their time come.
+    struct Bound(bool);
+    impl Drop for Bound {
+        fn drop(&mut self) {
+            if self.0 {
+                crate::arena::purge_excess();
+            }
+        }
+    }
+    let _bound = Bound(pending);
     if LAZY_COMMIT {
         // Nothing to restore: guard pages live only in Huge segments, and
         // purged or never-committed slices are recorded on the chunk instead
@@ -1616,6 +1627,10 @@ unsafe fn span_free_impl<const SCHEDULE: bool>(seg: *mut Segment, page: *mut Pag
         (*page).free = ptr::null_mut();
         (*page).local_free = ptr::null_mut();
         (*page).used = 0;
+        (*page).holes = 0;
+        if crate::page::HOLES {
+            (*page).lazy_end = 0;
+        }
         (*page).capacity = 0;
         (*page).reserved = 0;
         // `blockmap`: the map pointer is page state like the rest — leave it
@@ -1894,6 +1909,49 @@ unsafe fn purge_candidates(seg: *mut Segment, now: Option<u64>) -> usize {
     }
 }
 
+/// Purge the free spans too short to be scheduled ([`PURGE_MIN_SLICES`]) that
+/// were already free at the last call, at least `min_age_ms` ago, and note the
+/// others. Scheduling them as they are freed would purge the pages that a size
+/// class retires and takes straight back; staying free from one sweep to the
+/// next is what tells the rest apart. In a sparse heap they are many: each
+/// empty page between two live ones.
+///
+/// # Safety
+/// As [`purge_free_spans`].
+pub unsafe fn purge_short_spans(seg: *mut Segment, now: u64, min_age_ms: u32) -> usize {
+    // SAFETY: caller contract; free spans hold no live blocks, and `capacity`
+    // of a free span is its stamp (`now_ms`), 0 since it was freed.
+    unsafe {
+        let decommits = crate::options::is_enabled(5); // purge_decommits
+        let now = now_ms(now).max(1);
+        let mut n = 0;
+        let mut s = (*seg).free_spans;
+        while !s.is_null() {
+            let len = (*s).slice_count as usize;
+            if (!(*s).purged || (*s).partly) && len > 0 && len < PURGE_MIN_SLICES {
+                if (*s).capacity == 0 {
+                    (*s).capacity = now;
+                } else if now.wrapping_sub((*s).capacity) >= min_age_ms
+                    && os::purge(
+                        page_area(seg, page_index(seg, s)),
+                        len * SEGMENT_SLICE_SIZE,
+                        decommits,
+                    )
+                    .is_ok()
+                {
+                    (*s).purged = true;
+                    (*s).partly = false;
+                    (*s).free_is_zero = purge_zeroes(decommits);
+                    (*seg).purged_any = true;
+                    n += 1;
+                }
+            }
+            s = (*s).next;
+        }
+        n
+    }
+}
+
 /// Purge every FREE span of `seg` — used when a dying thread abandons it.
 ///
 /// An abandoned segment is orphaned until some other thread happens to adopt
@@ -1915,10 +1973,11 @@ unsafe fn purge_candidates(seg: *mut Segment, now: Option<u64>) -> usize {
 /// # Safety
 /// `seg` must be a live Normal segment whose free-span list is stable — i.e.
 /// the caller still owns it, which is true right up to the abandon publish.
-pub unsafe fn purge_free_spans(seg: *mut Segment) {
+pub unsafe fn purge_free_spans(seg: *mut Segment) -> usize {
     // SAFETY: caller still owns the segment; free spans have no live blocks.
     unsafe {
         let decommits = crate::options::is_enabled(5); // purge_decommits
+        let mut n = 0;
         let mut s = (*seg).free_spans;
         while !s.is_null() {
             let next = (*s).next;
@@ -1933,11 +1992,13 @@ pub unsafe fn purge_free_spans(seg: *mut Segment) {
                         (*s).partly = false;
                         (*s).free_is_zero = purge_zeroes(decommits);
                         (*seg).purged_any = true;
+                        n += 1;
                     }
                 }
             }
             s = next;
         }
+        n
     }
 }
 

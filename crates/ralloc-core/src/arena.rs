@@ -1070,6 +1070,32 @@ fn chunk_release_ex(
     true
 }
 
+/// Freed chunks that may stay resident until their time comes.
+const RESIDENT_CHUNKS: u32 = 1;
+
+/// Purge every pending chunk if more than [`RESIDENT_CHUNKS`] are waiting.
+/// Without it, a program that freed a lot and then went quiet kept it all.
+pub fn purge_excess() {
+    let count = ARENA_COUNT.load(Ordering::Acquire).min(MAX_ARENAS);
+    let mut waiting = 0;
+    for arena in &ARENAS[..count] {
+        let a = arena.load(Ordering::Acquire);
+        if a.is_null() {
+            continue;
+        }
+        // SAFETY: arena descriptors are live for the process.
+        unsafe {
+            for w in 0..(*a).live_chunks().div_ceil(WORD_BITS) {
+                let free = !(*a).used[w].load(Ordering::Acquire);
+                waiting += ((*a).purge_pending[w].load(Ordering::Acquire) & free).count_ones();
+            }
+        }
+    }
+    if waiting > RESIDENT_CHUNKS {
+        purge_due(true);
+    }
+}
+
 /// Purge the chunks returned under a positive `purge_delay` that have stayed
 /// free for the whole delay, or all of them when `force` (a forced collect).
 /// Each is claimed through its `used` bit first, so no tenant can receive a

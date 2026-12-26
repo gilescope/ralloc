@@ -384,7 +384,12 @@ pub struct Page {
     /// Blocks handed to the free list so far (lazy extension high-water mark).
     pub capacity: u32,
     /// Maximum blocks this page can hold.
-    pub reserved: u32,
+    pub reserved: u16,
+    /// The OS pages of a one-slice page that were given back while their
+    /// neighbours stayed live ([`page_punch_holes`]), one bit each. Every
+    /// block that STARTS in one is free, counted in `capacity`, and on no
+    /// list; [`page_refill_hole`] links them again.
+    pub holes: u16,
     /// Block size in bytes (0 = free span / unused slot).
     pub block_size: usize,
     /// Payload start of this page (`seg + idx * SEGMENT_SLICE_SIZE`), cached so
@@ -474,6 +479,9 @@ pub struct Page {
     /// it; 0 = the whole span is committed. Only a small or medium page is
     /// ever carved short, and [`page_extend`] commits the rest as the page's
     /// carved blocks reach it.
+    ///
+    /// Where nothing is carved short, and only there, [`HOLES`] keeps in this
+    /// byte which pairs of OS pages held an idle one at the last look.
     pub lazy_end: u8,
     /// Owning heap's tag (`mi_heap_new_ex`) — survives abandonment so
     /// `mi_abandoned_visit_blocks` can filter (upstream stores it on the page
@@ -537,7 +545,7 @@ pub unsafe fn debug_validate_page(page: *const Page, where_: &str) {
             );
             assert!((*page).slice_count > 0, "{where_}: zero slice_count");
             assert!(
-                (*page).capacity <= (*page).reserved,
+                (*page).capacity <= u32::from((*page).reserved),
                 "{where_}: capacity {} > reserved {}",
                 (*page).capacity,
                 (*page).reserved
@@ -584,6 +592,7 @@ impl Page {
             prev: ptr::null_mut(),
             used: 0,
             capacity: 0,
+            holes: 0,
             reserved: 0,
             block_size: 8,
             area: ptr::null_mut(),
@@ -1463,6 +1472,9 @@ pub unsafe fn page_extend_inline(page: *mut Page, area: *mut u8) {
         let capacity = (*page).capacity as usize;
         let reserved = (*page).reserved as usize;
         if capacity >= reserved {
+            if (*page).holes != 0 {
+                page_refill_hole(page);
+            }
             return;
         }
         // First carve of this page's life: place the liveness map AFTER the
@@ -1737,6 +1749,156 @@ pub unsafe fn page_purge_free_slots(
             }
         }
         n
+    }
+}
+
+/// Whether [`page_extend`] can still find this page a block.
+///
+/// # Safety
+/// `page` is a page slot the caller may read.
+#[inline(always)]
+pub unsafe fn page_can_grow(page: *const Page) -> bool {
+    // SAFETY: per contract.
+    unsafe { (*page).capacity < u32::from((*page).reserved) || (*page).holes != 0 }
+}
+
+/// The OS page size that [`page_punch_holes`] works in: 16 to a slice, which
+/// is what its masks hold.
+const HOLE: usize = 4096;
+/// Whether holes fit this geometry.
+pub const HOLES: bool = crate::OS_PAGES
+    && crate::types::SEGMENT_SLICE_SIZE == 16 * HOLE
+    && !crate::segment::PAGE_LAZY_COMMIT;
+
+/// Give back the OS pages of a small page that hold only free blocks, though
+/// blocks elsewhere in it are live. [`page_purge_free_slots`] does this for
+/// blocks of two OS pages or more, inside each block; here one OS page holds
+/// many blocks, whose links would be lost with it. So those blocks leave the
+/// free lists first, and `holes` remembers them.
+///
+/// An OS page goes only if it was also idle at the last look, unless `force`.
+/// Returns how many went.
+///
+/// # Safety
+/// `page` is a live one-slice page owned by the calling thread, whose blocks
+/// are smaller than two OS pages, and the OS page size is [`HOLE`].
+#[cold]
+#[inline(never)]
+pub unsafe fn page_punch_holes(page: *mut Page, force: bool, decommits: bool) -> usize {
+    const BLOCKS: usize = crate::types::SEGMENT_SLICE_SIZE / 8;
+    // SAFETY: owner thread, so `free`, `local_free` and `holes` are stable,
+    // and every block on those lists is a free block of this page. An OS page
+    // is discarded only when each block that overlaps it is free and none
+    // that starts in it is still linked.
+    unsafe {
+        let area = (*page).area.addr();
+        let bsize = (*page).block_size;
+        let capacity = (*page).capacity as usize;
+        let holes = (*page).holes;
+        debug_assert!((*page).slice_count == 1 && bsize < 2 * HOLE && capacity <= BLOCKS);
+
+        let mut free = [0u64; BLOCKS / 64];
+        let mut mark = |i: usize| free[(i / 64) % (BLOCKS / 64)] |= 1 << (i % 64);
+        for head in [(*page).free, (*page).local_free] {
+            let mut b = head;
+            while !b.is_null() {
+                mark((b.addr() - area) / bsize);
+                b = block_next(page, b);
+            }
+        }
+        for k in 0..16 {
+            if holes & (1 << k) != 0 {
+                for i in (k * HOLE).div_ceil(bsize)..((k + 1) * HOLE).div_ceil(bsize) {
+                    mark(i);
+                }
+            }
+        }
+
+        // Only pages that carved blocks cover whole: what lies past them was
+        // never written, or is not block storage.
+        let mut idle = 0u16;
+        for k in 0..16 {
+            if holes & (1 << k) == 0
+                && (k + 1) * HOLE <= capacity * bsize
+                && (k * HOLE / bsize..((k + 1) * HOLE).div_ceil(bsize))
+                    .all(|i| free[i / 64] & (1 << (i % 64)) != 0)
+            {
+                idle |= 1 << k;
+            }
+        }
+        let mut go = 0u16;
+        let mut pairs = 0u8;
+        for k in 0..16 {
+            if idle & (1 << k) != 0 {
+                if force || (*page).lazy_end & (1 << (k / 2)) != 0 {
+                    go |= 1 << k;
+                } else {
+                    pairs |= 1 << (k / 2);
+                }
+            }
+        }
+        (*page).lazy_end = pairs;
+        if go == 0 {
+            return 0;
+        }
+
+        // Unlink before discarding, while the links still read true.
+        for list in [&raw mut (*page).free, &raw mut (*page).local_free] {
+            let mut head = ptr::null_mut();
+            let mut tail: *mut Block = ptr::null_mut();
+            let mut b = *list;
+            while !b.is_null() {
+                let next = block_next(page, b);
+                if go & (1 << ((b.addr() - area) / HOLE)) == 0 {
+                    if tail.is_null() {
+                        head = b;
+                    } else {
+                        block_set_next(page, tail, b);
+                    }
+                    tail = b;
+                }
+                b = next;
+            }
+            if !tail.is_null() {
+                block_set_next(page, tail, ptr::null_mut());
+            }
+            *list = head;
+        }
+        (*page).holes = holes | go;
+        let mut left = go;
+        while left != 0 {
+            let first = left.trailing_zeros() as usize;
+            let len = (left >> first).trailing_ones() as usize;
+            left &= !((((1u32 << len) - 1) << first) as u16);
+            // A refusal costs only the memory: the blocks are unlinked either
+            // way, and a refill writes their links afresh.
+            let _ = crate::os::discard((*page).area.add(first * HOLE), len * HOLE, decommits);
+        }
+        go.count_ones() as usize
+    }
+}
+
+/// Link the blocks of one hole again, so that the page has some to give.
+///
+/// # Safety
+/// `page` is a live page owned by the calling thread, with `holes != 0`.
+#[cold]
+#[inline(never)]
+unsafe fn page_refill_hole(page: *mut Page) {
+    // SAFETY: owner thread. The blocks that start in a hole are free and on
+    // no list (`Page::holes`), so linking them gives each out once.
+    unsafe {
+        let bsize = (*page).block_size;
+        let k = (*page).holes.trailing_zeros() as usize;
+        (*page).holes &= (*page).holes - 1;
+        let first = (k * HOLE).div_ceil(bsize);
+        for i in (first..((k + 1) * HOLE).div_ceil(bsize)).rev() {
+            let b = (*page).area.add(i * bsize).cast::<Block>();
+            block_set_next(page, b, (*page).free);
+            (*page).free = b;
+        }
+        // A block that reaches into the page may have written there since.
+        (*page).free_is_zero = false;
     }
 }
 

@@ -29,6 +29,9 @@ pub use rusty_alloc::{MI_COMPAT_VERSION, VERSION, version};
 #[clippy::msrv = "1.100"]
 mod allocator;
 
+/// The allocator, under this fork's name.
+pub use self::RustyAlloc as Ralloc;
+
 /// The global allocator handle (zero-sized).
 ///
 /// It holds no state: every `RustyAlloc` is the same allocator, so copying

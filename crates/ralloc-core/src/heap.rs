@@ -182,6 +182,13 @@ impl Default for Heap {
 /// flushed.
 pub const LARGE_CACHE_MAX_SLICES: usize = (4 << 20) / SEGMENT_SLICE_SIZE;
 
+/// Generic trips between looks at the clock.
+const TICK: usize = 64;
+/// Nanoseconds between sweeps, at least.
+const SWEEP_EVERY: u64 = 50_000_000;
+/// One part in this many of the time may go on sweeping.
+const SWEEP_SHARE: u64 = 50;
+
 /// The heap.
 // Four flags, and they stay four `bool`s: each is an independent fact read on
 // its own path, and `deferred_due` is read as a whole byte by the allocation
@@ -287,6 +294,11 @@ pub struct Heap {
     /// When [`Heap::purge_tick`] last looked at this heap's free spans, in
     /// milliseconds of `prim::clock_now`, wrapping.
     pub purge_seen_ms: u32,
+    /// When [`Heap::sweep`] next looks for OS pages to give back, as a
+    /// `prim::clock_now` time; 0 before the first look at the clock.
+    pub sweep_next: u64,
+    /// Generic trips since the last periodic collect.
+    pub generic_trips: usize,
     /// One bit per bin: this heap has carved a page for it
     /// (`fresh_page`; maintained only under `PAGE_LAZY_COMMIT`).
     pub bins_seen: u128,
@@ -383,6 +395,8 @@ impl Heap {
             no_reclaim: false,
             purge_next: 0,
             purge_seen_ms: 0,
+            sweep_next: 0,
+            generic_trips: 0,
             bins_seen: 0,
             queues_live: [0; 8 * LIVE_WORDS],
             exiting: false,
@@ -779,7 +793,7 @@ impl Heap {
                 // here made LLVM rewrite the bin arithmetic on the HIT path
                 // above (+5.00 Ir/op on opscan `big`/`large`).
                 unsafe {
-                    if (*p).capacity < (*p).reserved {
+                    if crate::page::page_can_grow(p) {
                         return self.grow_front(bin, crate::types::SMALL_WSIZE_MAX + 1, p);
                     }
                 }
@@ -825,7 +839,7 @@ impl Heap {
                     self.stat_alloc();
                     return (b, u8::from((*p).free_is_zero));
                 }
-                if (*p).capacity < (*p).reserved {
+                if crate::page::page_can_grow(p) {
                     return self.grow_front(bin, w, p);
                 }
             }
@@ -899,10 +913,91 @@ impl Heap {
         let left = self.generic_countdown.wrapping_sub(1);
         self.generic_countdown = left;
         if left == usize::MAX {
-            self.generic_countdown =
-                crate::options::get_clamp(crate::options::GENERIC_COLLECT, 1, 1_000_000) as usize;
-            // SAFETY: owner thread, and `collect_inner` allocates nothing.
-            unsafe { self.collect_inner(false, false) };
+            self.tick();
+        }
+    }
+
+    /// Every [`TICK`] generic trips: the periodic collect if it is due by
+    /// count, and a sweep if one is due by the clock.
+    #[cold]
+    #[inline(never)]
+    fn tick(&mut self) {
+        let every =
+            crate::options::get_clamp(crate::options::GENERIC_COLLECT, 1, 1_000_000) as usize;
+        self.generic_trips += TICK;
+        self.generic_countdown = every.min(TICK);
+        // SAFETY: owner thread; neither allocates.
+        unsafe {
+            if self.generic_trips >= every {
+                self.generic_trips = 0;
+                self.collect_inner(false, false);
+            }
+            if crate::page::HOLES && crate::options::get(15) > 0 {
+                let now = crate::prim::clock_now();
+                if self.sweep_next == 0 {
+                    // A new heap has had nothing for long.
+                    self.sweep_next = now + SWEEP_EVERY;
+                } else if now >= self.sweep_next {
+                    self.sweep(now);
+                }
+            }
+        }
+    }
+
+    /// Give back what this heap has held free since the last sweep: OS pages
+    /// inside small pages, free spans, and chunks waiting in the arenas.
+    ///
+    /// The next one waits [`SWEEP_EVERY`], or as long as keeps sweeping to
+    /// about 1/[`SWEEP_SHARE`] of the time.
+    ///
+    /// # Safety
+    /// Owner thread.
+    unsafe fn sweep(&mut self, now: u64) {
+        // SAFETY: forwarded contract; queue members are live pages of this heap.
+        unsafe {
+            self.punch_holes(false);
+            if self.purge_next != 0 {
+                self.purge_tick();
+            }
+            let mut s = self.segments;
+            while !s.is_null() {
+                self.stats.purges +=
+                    segment::purge_short_spans(s, now, (SWEEP_EVERY / 1_000_000) as u32) as u64;
+                s = (*s).next;
+            }
+            self.stats.purges += crate::arena::purge_due(false) as u64;
+        }
+        let end = crate::prim::clock_now();
+        self.sweep_next = end + SWEEP_EVERY.max(end.saturating_sub(now) * SWEEP_SHARE);
+    }
+
+    /// [`crate::page::page_punch_holes`] over every small page that could have
+    /// an OS page to give: one with that much free besides its holes.
+    ///
+    /// # Safety
+    /// Owner thread.
+    unsafe fn punch_holes(&mut self, force: bool) {
+        if !crate::page::HOLES || crate::os::page_size() != 4096 {
+            return;
+        }
+        let decommits = crate::options::is_enabled(5);
+        // SAFETY: owner thread; queue members are live pages of this heap.
+        unsafe {
+            for bin in 1..=MAX_NORMAL_BIN {
+                let mut p = self.pages[bin].first;
+                while !p.is_null() {
+                    let bsize = (*p).block_size;
+                    if (*p).slice_count == 1 && bsize < 2 * 4096 {
+                        page_collect(p);
+                        let free = ((*p).capacity - (*p).used) as usize * bsize;
+                        if free >= 4096 * (1 + (*p).holes.count_ones() as usize) {
+                            self.stats.purges +=
+                                crate::page::page_punch_holes(p, force, decommits) as u64;
+                        }
+                    }
+                    p = (*p).next;
+                }
+            }
         }
     }
 
@@ -944,7 +1039,7 @@ impl Heap {
                 self.stat_alloc();
                 return (b, u8::from((*p).free_is_zero));
             }
-            if (*p).capacity < (*p).reserved {
+            if crate::page::page_can_grow(p) {
                 return self.grow_front(bin, crate::types::SMALL_WSIZE_MAX + 1, p);
             }
             self.heartbeat();
@@ -1038,7 +1133,7 @@ impl Heap {
             // real, not an assertion: a page that fails it (a caller that
             // did not collect, a block that came back since) simply takes
             // the loop like any other.
-            if !p.is_null() && (*p).free.is_null() && (*p).capacity >= (*p).reserved {
+            if !p.is_null() && (*p).free.is_null() && !crate::page::page_can_grow(p) {
                 let next = (*p).next;
                 Self::park_full(q, &raw mut self.pages[BIN_FULL], p);
                 p = next;
@@ -1055,7 +1150,7 @@ impl Heap {
                         self.saw_remote_free = true;
                     }
                 }
-                if (*p).free.is_null() && (*p).capacity < (*p).reserved {
+                if (*p).free.is_null() && crate::page::page_can_grow(p) {
                     // `(*p).area` is the cached payload start (see `Page::area`);
                     // it replaces `segment_of + page_index + page_area` — a mask,
                     // a division and a shift — with one load on the refill path.
@@ -1192,7 +1287,7 @@ impl Heap {
             // not a runtime `div`. Refuted once before, but only as a pair
             // with the `page_extend` substitution that was itself the loss.
             (*p).reserved =
-                crate::bins::div_by_block_size(slices * SEGMENT_SLICE_SIZE, bsize) as u32;
+                crate::bins::div_by_block_size(slices * SEGMENT_SLICE_SIZE, bsize) as u16;
             // `blockmap`: the liveness map is carved from the front of this
             // page's payload (see `page_extend`), so the block count has to
             // come down by the bytes it occupies or the last block would run
@@ -1209,11 +1304,12 @@ impl Heap {
                 let raw = (slices * SEGMENT_SLICE_SIZE) / bsize;
                 let bm = crate::page::bitmap_bytes(raw);
                 (*p).reserved =
-                    crate::bins::div_by_block_size(slices * SEGMENT_SLICE_SIZE - bm, bsize) as u32;
+                    crate::bins::div_by_block_size(slices * SEGMENT_SLICE_SIZE - bm, bsize) as u16;
                 (*p).payload = ptr::null_mut();
                 (*p).bs_inv = crate::page::odd_mod_inverse(bsize >> bsize.trailing_zeros());
             }
             (*p).capacity = 0;
+            (*p).holes = 0;
             (*p).used = 0;
             (*p).free = ptr::null_mut();
             (*p).local_free = ptr::null_mut();
@@ -2082,6 +2178,16 @@ impl Heap {
                 }
                 w += 1;
             }
+            // Only for a heap that lives on: a thread that ends would pay for
+            // pages that whoever adopts them is about to use.
+            if reclaim && purge_on {
+                self.punch_holes(true);
+                let mut s = self.segments;
+                while !s.is_null() {
+                    self.stats.purges += segment::purge_free_spans(s) as u64;
+                    s = (*s).next;
+                }
+            }
             // Scheduled purges (positive `purge_delay`): those past their
             // deadline, or all of them on a forced collect, which is what
             // `mi_collect(true)` asks for. After the sweep, so spans it just
@@ -2856,6 +2962,13 @@ pub unsafe fn visit_segment_blocks(
                         freemap[off / 64] |= 1 << (off % 64);
                     }
                 };
+                if (*slot).holes != 0 {
+                    for i in 0..cap {
+                        if (*slot).holes & (1 << (i * bsize / 4096)) != 0 {
+                            mark(area_ptr.add(i * bsize).cast());
+                        }
+                    }
+                }
                 // Links must be read through block_next: they are ENCODED in
                 // secure builds (reading them raw here indexed the bitmap
                 // with garbage — found by the M8 parallel gate).
