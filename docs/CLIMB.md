@@ -64,9 +64,9 @@ Nanoseconds per node to *walk* a structure after it was built, and to build it (
 
 The gain is for structures built in one go and walked in order. A `BTreeMap` and three-part records showed none.
 
-## Step 3: no pauses
+## Step 3: tidy in small steps
 
-No call to malloc or free does more than a few microseconds of tidying, whatever the size of the heap.
+The tidying that a malloc or free takes on is a few microseconds of work, however large the heap. This bounds the work, not the time: it's measured, not proven, and a page fault or an interrupt still takes what it takes. An explicit `collect` and a thread's exit still do all their work at once.
 
 - One sweep, in steps of about 6 µs, collects remote frees, retires empty slabs and gives memory back. It replaces the collect of the whole heap every 10,000 slow calls.
 - Memory goes back 64 KiB at a time. A program that frees a lot pays as it goes, a step for each slab emptied.
