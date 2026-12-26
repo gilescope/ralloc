@@ -2,7 +2,7 @@
 
 ralloc starts from the best pure-Rust allocator measured, and each step has to pay for itself.
 
-**Rules.** Compare with the previous step in the same interleaved run. Keep a step only if the tests pass in every feature mode, and it wins on speed or memory without a real loss on the other. `bench/build.sh && bench/run.py 9`.
+**Rules.** Compare with the previous step in the same interleaved run. Keep a step only if the tests pass in every feature mode, and it wins on speed or memory without a real loss on the other. `bench/build.sh && bench/run.py 9` for the whole suite, and `bench/shuffle.py` with 40 runs or more to settle a difference under 15%.
 
 **Machine so far.** A shared 2-vCPU cloud VM. CPU time, best of 9; the median spread between repeats is about 15%, so differences under 5% mean nothing. There are no results yet for more than two threads.
 
@@ -125,9 +125,27 @@ Tried and dropped:
 | Looking at 8, 16 or 32 spans, not 64 | No clear difference in speed or memory. |
 | Medium slabs of 256 KiB, not 512 | 2 MiB less at peak on `medium`, but about 14% slower. |
 
-**Correction: `vec_grow` is level with jemalloc**, not 24% behind. Over 40 shuffled runs: best 50 ms against 52, median 65 against 61. The allocator is about 1% of that load; the rest is `Vec::push` and `memcpy`.
+*This step also claimed that `vec_grow` was level with jemalloc and that page faults might explain `large`. Step 6 found both wrong.*
 
-`large` is still about 1.5x yimalloc's CPU time. The clock and the span search are not the reason. Page faults may be: 8,565 against 6,206.
+## Step 6: a tighter span search, and fewer looks at the clock
+
+A sampling profile of `large` put about a quarter of the time in the search for a free span and 10% in reading the clock. Page faults did not show. The benchmark writes only the first and last byte of each block, so its fault count says how much address space was reused, not where the time goes.
+
+- **Span search.** Length, purged and address are packed into one number, and the least wins. The choice is the same.
+- **Clock.** While a sweep was under way, every slow trip read the clock to see if the next step was due: 74,000 reads in 2 million operations of `medium`. It now looks after 1, 2, 4 trips and so on, up to 64, and starts again at 1 when a step was due. A quiet program still gets a step on every trip.
+
+CPU milliseconds, median of 40 shuffled runs (`bench/shuffle.py`):
+
+| | step 5 | step 6 | yimalloc |
+|---|---|---|---|
+| `large` | 59.6 | **54.2** | 41.1 |
+| `medium` | 116.3 | **103.2** | 126.1 |
+
+- Other loads are level. Across the suite, 0.69x jemalloc (core), against 0.70 for step 5, 0.82 yimalloc and 0.83 mimalloc in the same run. The machine was noisy that day.
+- Code size is unchanged at 47.6 KB. Pauses and memory return are level with step 5.
+- All five feature modes pass. A new test covers a flaw in the first version, which gave up after 64 spans even if none had fitted; it fails with the flaw put back.
+
+**`vec_grow` is about 12% behind jemalloc.** Over 60 shuffled runs: 63.9 against 57.0 ms at the median, 47.7 against 42.9 at best. ralloc runs 11% fewer instructions there and has as many simulated cache misses, and mimalloc is 21% behind. A guess, not tested: it grows eight vectors side by side, and mimalloc-shaped allocators place their buffers at the same offset within a page, which processors handle badly.
 
 ## `z`: small code for WebAssembly
 
@@ -150,9 +168,10 @@ Bytes added to a module over an allocator that never frees (`opt-level = "z"`, `
 
 ## Next
 
-1. **`large` and `medium`**: yimalloc uses less CPU on the first, and less memory on both. Next idea: find where the extra page faults come from.
-2. **Less code.** 47.6 KB of machine code, and 14,500 lines of source to verify. Look for whole features a Rust-only allocator can drop.
-3. **`larson`**: 16 MiB at peak against yimalloc's 6.
-4. **Idle processes.** Needs a background thread, which is a decision for Giles.
-5. **A real machine:** 8 or more cores, `perf`, and hugepages. Giving back 4 KiB pages may break up huge pages; untested here.
-6. **Miri and loom**, then the first proofs. `ralloc-tiny` is about 200 lines and would be a good first target for Verus.
+1. **`vec_grow`**: test the guess above. If it holds, start large and medium blocks at varied cache lines, if that costs no memory worth having.
+2. **`large`**: still 1.3x yimalloc, which keeps freed blocks in bins by size. **`medium`**: about twice its peak memory.
+3. **Less code.** 47.6 KB of machine code, and 14,500 lines of source to verify. Look for whole features a Rust-only allocator can drop.
+4. **`larson`**: 16 MiB at peak against yimalloc's 6.
+5. **Idle processes.** Needs a background thread, which is a decision for Giles.
+6. **A real machine:** 8 or more cores, `perf`, and hugepages. Giving back 4 KiB pages may break up huge pages; untested here.
+7. **Miri and loom**, then the first proofs. `ralloc-tiny` is about 200 lines and would be a good first target for Verus.

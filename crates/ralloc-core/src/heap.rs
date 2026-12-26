@@ -949,8 +949,8 @@ impl Heap {
     fn tick(&mut self) {
         let every =
             crate::options::get_clamp(crate::options::GENERIC_COLLECT, 1, 1_000_000) as usize;
-        self.generic_trips += self.tick_every;
-        self.tick_every = TICK;
+        let last = core::mem::replace(&mut self.tick_every, TICK);
+        self.generic_trips += last;
         // SAFETY: owner thread; neither allocates.
         unsafe {
             if !crate::OS_PAGES {
@@ -969,13 +969,16 @@ impl Heap {
                     self.generic_trips = 0;
                     self.sweep_next = self.sweep_next.min(now);
                 }
-                if now >= self.sweep_next {
+                let due = now >= self.sweep_next;
+                if due {
                     self.sweep(now);
                 }
                 if self.sweeping {
                     // A quiet program makes few trips, and would take many
-                    // times longer to finish than it has to.
-                    self.tick_every = 1;
+                    // times longer to finish than it has to: one trip a step.
+                    // A busy one makes hundreds before the next step is due,
+                    // and looks at the clock after 1, 2, 4 of them and so on.
+                    self.tick_every = if due { 1 } else { TICK.min(last * 2) };
                 }
             }
         }

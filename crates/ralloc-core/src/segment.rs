@@ -1252,7 +1252,7 @@ const fn purge_zeroes(decommits: bool) -> bool {
 /// short. Its committed extent is its `block_size`.
 const LAZY_LARGE: u8 = u8::MAX;
 
-/// Free spans that [`best_span`] compares, at most.
+/// Free spans that [`best_span`] compares, unless none of them fits.
 const SPAN_LOOKS: usize = 64;
 
 /// The free span to carve `slices` from, or null: the shortest that has them,
@@ -1266,19 +1266,20 @@ unsafe fn best_span(seg: *mut Segment, slices: usize) -> *mut Page {
     // SAFETY: caller contract; the list holds free spans of `seg`.
     unsafe {
         let mut best: *mut Page = ptr::null_mut();
-        let mut best_key = (usize::MAX, usize::MAX);
-        let mut left = SPAN_LOOKS;
+        // Length over, purged, place in the segment: one number, least wins.
+        // A span too short wraps round to a length no real one has.
+        let mut best_key = u64::MAX >> 1;
+        let mut looks = 0;
         let mut s = (*seg).free_spans;
-        while !s.is_null() && (left != 0 || best.is_null()) {
-            let len = (*s).slice_count as usize;
-            if len >= slices {
-                let key = (len * 2 + usize::from((*s).purged && !(*s).partly), s.addr());
-                if key < best_key {
-                    best = s;
-                    best_key = key;
-                }
+        while !s.is_null() && (looks < SPAN_LOOKS || best.is_null()) {
+            let over = u64::from((*s).slice_count).wrapping_sub(slices as u64);
+            let purged = u64::from((*s).purged && !(*s).partly);
+            let key = (over << 33) | (purged << 32) | (s.addr() - seg.addr()) as u64;
+            if key < best_key {
+                best = s;
+                best_key = key;
             }
-            left = left.saturating_sub(1);
+            looks += 1;
             s = (*s).next;
         }
         best
@@ -3032,6 +3033,51 @@ mod purge_delay_tests {
             }
             for k in [0, 1, 2, 3, 4, 5, 6, 7, 8] {
                 span_free(seg, spans[k]);
+            }
+            segment_free(seg).expect("free");
+        }
+    }
+
+    /// However many short spans were freed since, a long one is still found.
+    #[test]
+    fn a_carve_looks_until_something_fits() {
+        const N: usize = 2 * (SPAN_LOOKS + 6);
+        let _g = crate::arena::adopt_tests::lock();
+        if N + 4 + HEADER_SLICES > SLICES_PER_SEGMENT {
+            return; // a small geometry
+        }
+        crate::options::set(15, -1);
+        // SAFETY: a segment of our own exclusive arena, this thread only;
+        // every span is freed once and the segment freed empty.
+        unsafe {
+            let seg = segment_alloc(arena()).expect("segment");
+            let take = |n| {
+                let (pg, _) = span_alloc(seg, n);
+                assert!(!pg.is_null());
+                (*pg).block_size = SEGMENT_SLICE_SIZE;
+                pg
+            };
+            let long = take(3);
+            let singles: [_; N] = core::array::from_fn(|_| take(1));
+            // Both ends of the list, whichever end a free goes to.
+            for order in 0..2 {
+                if order == 0 {
+                    span_free(seg, long);
+                }
+                for k in (1..N).step_by(2) {
+                    span_free(seg, singles[k]);
+                }
+                if order == 1 {
+                    span_free(seg, long);
+                }
+                assert_eq!(take(3), long);
+                for _ in (1..N).step_by(2) {
+                    take(1);
+                }
+            }
+            span_free(seg, long);
+            for pg in singles {
+                span_free(seg, pg);
             }
             segment_free(seg).expect("free");
         }
