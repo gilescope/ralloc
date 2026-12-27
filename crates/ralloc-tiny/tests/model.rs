@@ -1,4 +1,5 @@
 //! Random work checked against a model: contents, alignment, no overlap, and all memory whole again at the end.
+#![allow(clippy::undocumented_unsafe_blocks)] // Every block here is allocated, checked and freed by the test itself.
 use ralloc_tiny::RallocTiny;
 use std::alloc::{GlobalAlloc, Layout};
 use std::collections::BTreeMap;
@@ -25,13 +26,15 @@ fn model() {
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let mut live: BTreeMap<usize, (Layout, u8)> = BTreeMap::new();
     let claim = |live: &BTreeMap<usize, (Layout, u8)>, p: usize, l: Layout| {
-        assert!(p != 0 && p % l.align() == 0);
+        assert!(p != 0 && p.is_multiple_of(l.align()));
         if let Some((q, (m, _))) = live.range(..p + l.size()).next_back() {
             assert!(q + m.size() <= p, "overlap");
         }
     };
-    for step in 0..400_000 {
-        let grow_phase = (step / 40_000) % 2 == 0;
+    // Miri is some thousand times slower.
+    let steps = if cfg!(miri) { 1_500 } else { 400_000 };
+    for step in 0..steps {
+        let grow_phase = (step / (steps / 10)) % 2 == 0;
         let key = live
             .range(rng.below(usize::MAX >> 1)..)
             .next()

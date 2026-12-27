@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo clippy --locked -p ralloc-core --all-targets --features blockmap,debug_checks -- -D warnings
+      - run: cargo clippy --locked -p ralloc-core --all-targets --features secure,blockmap -- -D warnings
+      - run: cargo doc --locked --workspace --no-deps
+        env: { RUSTDOCFLAGS: -D warnings -A rustdoc::private_intra_doc_links }
+
+  test:
+    name: test (${{ matrix.features || 'default' }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        features: ["", debug_checks, secure, "blockmap,debug_checks", "secure,blockmap"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test --locked --release -p ralloc-core --features "${{ matrix.features }}" --no-fail-fast
+      - run: cargo test --locked --release -p ralloc -p ralloc-tiny
+        if: matrix.features == ''
+
+  # Every interleaving of the hand-over between threads, in small models.
+  loom:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test --locked --release -p ralloc-core --test loom_xthread
+        env: { RUSTFLAGS: --cfg loom }
+
+  # Undefined behaviour, in the parts that Miri can run: no system calls.
+  miri:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install nightly --profile minimal --component miri && rustup default nightly
+      - run: cargo miri test --locked -p ralloc-core --test prim_miri
+      - run: cargo miri test --locked -p ralloc-tiny
+        env: { MIRIFLAGS: -Zmiri-permissive-provenance }
+
+  # The oldest Rust that Cargo.toml promises.
+  msrv:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install 1.88 --profile minimal && rustup default 1.88
+      - run: cargo check --locked --workspace
+
+  wasm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown && rustup default stable
+      - run: cargo build --locked --release --target wasm32-unknown-unknown -p ralloc
+      - run: cargo build --locked --release --target wasm32-unknown-unknown -p ralloc --features z
+      - run: bench/wasm/check-size.sh

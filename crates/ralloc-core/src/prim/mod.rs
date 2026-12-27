@@ -1,5 +1,5 @@
 //! OS primitive layer (mirrors upstream `src/prim/*`, plan §6). One backend per
-//! platform, selected at compile time; under miri a registry-backed [`mock`]
+//! platform, selected at compile time; under miri a registry-backed `mock`
 //! stands in so the layers above stay testable where FFI cannot run (gate G4).
 //!
 //! This module is one of the few allowed `unsafe` (plan §6 policy): every block

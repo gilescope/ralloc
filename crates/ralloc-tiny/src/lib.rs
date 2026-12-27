@@ -7,8 +7,8 @@
 //!
 //! Rust passes a block's size back when it frees it, so blocks carry no header.
 //!
-//! - **Blocks up to [`MAX`]** have a free list for each size class, four classes
-//!   to a doubling. Small ones are carved a [`RUN`] at a time, in address order.
+//! - **Blocks up to 32 KiB** have a free list for each size class, four classes
+//!   to a doubling. Small ones are carved a run at a time, in address order.
 //! - **Everything else**, runs included, comes first fit from one list of free
 //!   extents in address order, which merges neighbours.
 //!
@@ -336,7 +336,7 @@ mod tests {
         for size in 1..=MAX {
             let got = round(size);
             let class = class(got, UNIT);
-            assert!(got >= size && got % UNIT == 0 && round(got) == got);
+            assert!(got >= size && got.is_multiple_of(UNIT) && round(got) == got);
             assert!((1..=CLASSES).contains(&class), "{size} is class {class}");
             // Waste is under a unit or a fifth.
             assert!(
