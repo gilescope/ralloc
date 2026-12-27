@@ -290,7 +290,8 @@ fn grow(pages: usize) -> usize {
 #[cfg(not(target_family = "wasm"))]
 fn grow(pages: usize) -> usize {
     use core::sync::atomic::{AtomicUsize, Ordering};
-    const PAGES: usize = 4096;
+    // Miri keeps track of every byte.
+    const PAGES: usize = if cfg!(miri) { 64 } else { 4096 };
     #[repr(align(65536))]
     struct Memory(UnsafeCell<[u8; PAGES * PAGE]>);
     // SAFETY: each part is handed out once.

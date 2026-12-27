@@ -4492,8 +4492,12 @@ mod commit_footprint_tests {
         }
     }
 
-    /// A heap that freed large spans and went on to other work gives them
-    /// back as it works, a step at a time.
+    /// A heap that freed a large span and went on to other work gives it back
+    /// as it works, a step at a time.
+    ///
+    /// The other work has a shorter free span to live in, which best fit
+    /// prefers. A slab freed next to the large one would merge with it, and
+    /// start its wait over (docs/CLIMB.md, "Next").
     #[test]
     #[cfg_attr(miri, ignore)] // megabytes of writes, and sleeps
     fn a_heap_purges_what_it_has_seen_free_for_a_delay() {
@@ -4507,14 +4511,32 @@ mod commit_footprint_tests {
             return;
         }
         crate::options::set(15, 1);
-        retire_a_large_span(size);
-        let before = stats().purges;
+        // The first freed is kept for a while, as the one-span cache. The pins
+        // stay, so nothing that is freed here has a free neighbour.
+        let pin = 2 * crate::types::MEDIUM_OBJ_SIZE_MAX;
+        let [cached, pin1, large, pin2, short, pin3] = [size, pin, size, pin, size / 6 * 5, pin]
+            .map(|n| {
+                let p = malloc(n);
+                assert!(!p.is_null());
+                // SAFETY: a live block of `n` bytes.
+                unsafe { p.write_bytes(1, n) };
+                p
+            });
+        let seg = segment_of(large);
+        // SAFETY: `large` is live in a segment of this heap, which `pin1` keeps.
+        let span = unsafe { page_of(seg, large) };
+        for p in [cached, large, short] {
+            // SAFETY: live, freed once.
+            unsafe { free(p) };
+        }
         std::thread::sleep(std::time::Duration::from_millis(60));
         // Other work, with nothing large in it and no collect.
         let mut most = 0;
         let start = std::time::Instant::now();
+        // SAFETY: the slot of a free span of this heap's own segment.
+        let purged = || unsafe { (*span).purged };
         // The first look may only stamp the span, and a later one purge it.
-        while stats().purges - before < 24 && start.elapsed().as_secs() < 2 {
+        while !purged() && start.elapsed().as_secs() < 10 {
             let blocks: [_; 256] = core::array::from_fn(|_| malloc(3_333));
             for p in blocks {
                 assert!(!p.is_null());
@@ -4524,13 +4546,15 @@ mod commit_footprint_tests {
                 most = most.max(stats().purges - was);
             }
         }
-        assert!(
-            stats().purges - before >= 24,
-            "a span left free was not purged"
-        );
+        let gone = purged();
+        crate::options::set(15, -1);
+        for p in [pin1, pin2, pin3] {
+            // SAFETY: live, freed once.
+            unsafe { free(p) };
+        }
+        assert!(gone, "a span left free was not purged");
         // Counted in slices. One call may take several only if they are cheap.
         assert!(most < 24, "one free paid for a whole span");
-        crate::options::set(15, -1);
     }
 
     /// The loop the observation rule exists for: free, pause longer than the
@@ -4552,12 +4576,15 @@ mod commit_footprint_tests {
         let pin = malloc(64);
         // The first round carves; the rest reuse what it freed.
         retire_a_large_span(size);
-        let before = stats().purges;
+        // Its own spans only: other tests leave chunks in the arenas, and any
+        // heap gives those back.
+        let own = || stats().purges as usize - crate::arena::CHUNK_STEPS.get();
+        let before = own();
         for round in 0..8 {
             std::thread::sleep(std::time::Duration::from_millis(12));
             retire_a_large_span(size);
             assert_eq!(
-                stats().purges,
+                own(),
                 before,
                 "round {round}: memory about to be reused was purged"
             );

@@ -18,7 +18,11 @@ impl Rng {
 
 fn check(p: usize, len: usize, tag: u8) {
     let s = unsafe { std::slice::from_raw_parts(std::ptr::with_exposed_provenance::<u8>(p), len) };
-    assert!(s.iter().all(|&b| b == tag), "{len} bytes at {p:#x} changed");
+    let step = if cfg!(miri) { 127 } else { 1 };
+    assert!(
+        s.iter().step_by(step).chain(s.last()).all(|&b| b == tag),
+        "{len} bytes at {p:#x} changed"
+    );
 }
 
 #[test]

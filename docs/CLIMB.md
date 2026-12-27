@@ -226,7 +226,8 @@ Bytes added to a module over an allocator that never frees (`opt-level = "z"`, `
 1. **Idle processes.** One that stops dead after freeing large blocks keeps them all. Needs a background thread, which is a decision for Giles.
 2. **`medium` and `larson` at peak**: 24 MiB against yimalloc's 12, and 16 against 6.
 3. **`large`**: 1.3x yimalloc.
-4. **Large blocks freed at random** take up to 5 s to start going back.
-5. **Less code.** 49.4 KB of machine code, and 14,500 lines of source to verify. Look for whole features a Rust-only allocator can drop.
-6. **A real machine:** 8 or more cores, `perf`, and hugepages. Giving back 4 KiB pages may break up huge pages; untested here.
-7. **Miri and loom**, then the first proofs. `ralloc-tiny` is about 200 lines and would be a good first target for Verus.
+4. **Free memory next to busy slabs.** When a slab is freed beside a free span the two merge, and the whole counts as just freed. So a program that keeps freeing slabs next to a large free span can keep all of it resident. The first CI run found this: a unit test's 2 MiB span was still resident after 2 s.
+5. **Large blocks freed at random** take up to 5 s to start going back.
+6. **Less code.** 49.4 KB of machine code, and 14,500 lines of source to verify. Look for whole features a Rust-only allocator can drop.
+7. **A real machine:** 8 or more cores, `perf`, and hugepages. Giving back 4 KiB pages may break up huge pages; untested here.
+8. **Miri and loom** run in CI, over the OS layer, `ralloc-tiny` and the hand-over between threads. Cover more of the core, then the first proofs. `ralloc-tiny` is about 200 lines and would be a good first target for Verus.
