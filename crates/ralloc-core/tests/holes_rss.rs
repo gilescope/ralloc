@@ -1,5 +1,6 @@
 //! Alone in its process, since it reads the RSS.
 #![cfg(all(target_os = "linux", not(miri)))]
+#![allow(clippy::undocumented_unsafe_blocks)] // Every block here is allocated, checked and freed by the test itself.
 use rusty_alloc::alloc::{collect, free, malloc};
 
 fn rss() -> usize {

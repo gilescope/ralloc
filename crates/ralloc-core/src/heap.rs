@@ -2689,7 +2689,7 @@ impl Heap {
     /// byte-identical behaviour).
     ///
     /// # Safety
-    /// As [`free_local`], with `seg == segment_of(p)`.
+    /// As `Heap::free_local`, with `seg == segment_of(p)`.
     pub unsafe fn free_local_at(&mut self, seg: *mut Segment, pg: *mut Page, p: *mut u8) {
         debug_assert_eq!(seg, segment_of(p));
         // SAFETY: caller resolved this page already.

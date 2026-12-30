@@ -1528,7 +1528,7 @@ pub unsafe fn free(p: *mut u8) {
 
 /// The body of [`free`], for the ONE caller that should carry it inline: the
 /// LD_PRELOAD override's exported `free`, which otherwise pays a GOT-indirect
-/// `jmp` thunk on every call. This is NOT the thrice-refuted "#[inline] on
+/// `jmp` thunk on every call. This is NOT the thrice-refuted "`#[inline]` on
 /// `free`" — that inlined the body into every internal caller (realloc and
 /// friends) and lost to the register pressure it created there. Internal
 /// callers keep calling the outlined [`free`] above; only an export that IS
@@ -2408,7 +2408,7 @@ unsafe fn realloc_live(p: ptr::NonNull<u8>, newsize: usize) -> *mut u8 {
 ///
 /// # Safety
 /// `p` must be a live pointer from this allocator, allocated with a layout
-/// of at most [`crate::types::NATURAL_ALIGN`]; invalidated on move.
+/// of at most `NATURAL_ALIGN`; invalidated on move.
 #[inline(never)]
 pub unsafe fn realloc_rust(
     p: ptr::NonNull<u8>,
@@ -3225,7 +3225,7 @@ pub unsafe fn heap_zalloc_fast(hb: *mut init::HeapBox, size: usize) -> *mut u8 {
 
 /// [`heap_realloc`] in the shape of [`realloc_live_body`], for a block the
 /// caller knows is live and was allocated with a layout of at most
-/// [`crate::types::NATURAL_ALIGN`].
+/// `NATURAL_ALIGN`.
 ///
 /// `heap_realloc` asks `usable_size` the general way, allocates through
 /// `heap_malloc` and frees through `free`: 64.5 instructions a call on a

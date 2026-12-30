@@ -1,7 +1,7 @@
 //! OS-call census: how many times each operating-system call was made.
 //!
 //! An instrument, not a feature. Built only under `--cfg ra_os_census`;
-//! otherwise [`hit`] is empty and every call site compiles to nothing. A
+//! otherwise `hit` is empty and every call site compiles to nothing. A
 //! system call removed is a deterministic instruction saving the clock cannot
 //! resolve and no user-mode counter sees, so the Windows campaign
 //! (`docs/plans/windows-veins.md`) counts calls instead: exact, the same on

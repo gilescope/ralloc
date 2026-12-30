@@ -13,7 +13,7 @@ pub const INTPTR_SIZE: usize = core::mem::size_of::<usize>();
 /// Source: `mimalloc.h` v2.4.5 — `#define MI_SMALL_WSIZE_MAX (128)`.
 ///
 /// `--cfg ra_small_wsize="256"` / `"512"` raises it, and the default is
-/// unchanged. The cfg exists for the same reason [`GENERIC_COLLECT_DEFAULT`]
+/// unchanged. The cfg exists for the same reason `GENERIC_COLLECT_DEFAULT`
 /// grew one: a bare-metal consumer could measure that this bound was costing
 /// it and had no way to move it.
 ///

@@ -1,5 +1,6 @@
 //! OS pages given back from inside live small pages (`page::page_punch_holes`).
 #![cfg(all(target_os = "linux", not(miri)))]
+#![allow(clippy::undocumented_unsafe_blocks)] // Every block here is allocated, checked and freed by the test itself.
 use rusty_alloc::alloc::{collect, free, malloc};
 
 struct Rng(u64);
@@ -50,7 +51,7 @@ fn live_blocks_survive_punching() {
                 // Keep few, then some, so that holes open and close around live blocks.
                 let keep = [40, 3, 200, 2, 15, 7][round];
                 live.retain(|&(p, tag)| {
-                    let stay = rng.next() % keep == 0;
+                    let stay = rng.next().is_multiple_of(keep);
                     if !stay {
                         check(p, size, tag);
                         free(p);

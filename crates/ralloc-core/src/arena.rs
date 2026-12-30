@@ -1107,6 +1107,13 @@ pub fn chunk_note_used(p: *mut u8, bytes: usize) {
 /// Bytes given back at a time.
 const PURGE_STEP: usize = 64 << 10;
 
+#[cfg(test)]
+std::thread_local! {
+    /// Steps this thread has taken, over chunks that any thread may have freed:
+    /// for tests that count what their own heap purges.
+    pub(crate) static CHUNK_STEPS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
 /// Give back one [`PURGE_STEP`] of a chunk that has waited its time, or of any
 /// waiting chunk if more than [`RESIDENT`] bytes are: a program that freed a
 /// lot and then goes quiet would otherwise keep it all. Whether there was one.
@@ -1150,6 +1157,8 @@ pub fn purge_step() -> bool {
     if !due && waiting <= RESIDENT {
         return false;
     }
+    #[cfg(test)]
+    CHUNK_STEPS.set(CHUNK_STEPS.get() + 1);
     let (w, m): (usize, BitWord) = (j / WORD_BITS, 1 << (j % WORD_BITS));
     // SAFETY: as in `purge_due`: the chunk is free, and held through its
     // `used` bit while it is touched. Between steps a tenant may take it: what
