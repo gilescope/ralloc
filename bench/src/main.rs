@@ -287,7 +287,15 @@ fn memory(name: &str) {
     let mut rng = Rng(42);
     let base = rss_kib();
     // `rss_big_*`: blocks of 64 KiB to 2 MiB.
-    let (n, lo, hi) = if name.contains("_big") { (400, 16, 21) } else { (400_000, 5, 11) };
+    // `rss_busy`: 16 MiB of them, and then bursts of some 2 MiB of small blocks.
+    let busy = name.ends_with("_busy");
+    let (n, lo, hi) = if name.contains("_big") {
+        (400, 16, 21)
+    } else if busy {
+        (28, 16, 21)
+    } else {
+        (400_000, 5, 11)
+    };
     let mut v: Vec<Option<Block>> = Vec::with_capacity(n);
     for _ in 0..n {
         let b = Block::new(rng.size(lo, hi));
@@ -296,7 +304,7 @@ fn memory(name: &str) {
     }
     let live = rss_kib();
     let (mut kept, mut worst) = (0, 0);
-    let keep_one_in = if name.ends_with("_all") || name.ends_with("_idle") { usize::MAX } else { 20 };
+    let keep_one_in = if name.ends_with("_all") || name.ends_with("_idle") || busy { usize::MAX } else { 20 };
     for slot in &mut v {
         if keep_one_in == usize::MAX || rng.below(keep_one_in) != 0 {
             let t = Instant::now();
@@ -312,6 +320,10 @@ fn memory(name: &str) {
     while Instant::now() < end {
         if name.ends_with("_idle") {
             std::thread::sleep(end - Instant::now());
+        } else if busy {
+            let burst: Vec<Block> = (0..700).map(|_| Block::new(rng.size(10, 13))).collect();
+            drop(burst);
+            std::thread::sleep(Duration::from_micros(500));
         } else {
             for _ in 0..200 {
                 drop(Block::new(rng.size(5, 11)));

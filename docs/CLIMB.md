@@ -202,6 +202,27 @@ Tried and dropped:
 
 *Two measurements changed in this step. `rss_idle` now times each free, which slows the loop enough for ralloc to keep pace: 71 MiB, for step 7 as well, where the older figures say 115 to 135. And the program that `codesize.sh` measures now makes page-aligned allocations: step 7 is 49.0 KB by that measure, and step 8 is 49.4.*
 
+## Step 9: a busy slab no longer keeps its neighbour
+
+**The flaw**, found by the first CI run. A free span had one age. A slab freed beside it merged with it, and the whole counted as just freed. So a program that kept taking and freeing slabs there kept all of it resident.
+
+**What.** A free span now also remembers its cold part: the stretch that nothing has used since a given time. A merge keeps the cold part of the neighbour with more to give back, a carve only trims it, and it is purged from its far end, so no progress is lost. It fits in two fields that a free span had no use for.
+
+MiB resident 1.5 s after freeing 19 MiB of large blocks, while taking and dropping some 2 MiB of small ones (`rss_busy`):
+
+| | step 8 | step 9 | jemalloc | mimalloc | yimalloc |
+|---|---|---|---|---|---|
+| | 22 | **6** | 21–26 | 25 | 16 |
+
+About 2.4 MiB of that is the program itself.
+
+The price:
+
+- **`large` is 4% slower** (median of 60 shuffled runs, 40.1 against 38.7 ms). Other loads, pauses and the other memory measurements are level.
+- **Code.** 1.5 KB more, at 50.9 KB.
+
+**Tests.** A model test makes 60,000 random takes, frees, growths and purges, and checks each against its own record of when every slice was last used. Five bugs planted in the new code were all caught. All five feature modes pass, and the unit tests passed 100 repeats on one to eight threads.
+
 ## `z`: small code for WebAssembly
 
 `ralloc` with the `z` feature is a separate small allocator, `ralloc-tiny`, under the same `Ralloc` name. The general one is unchanged by it. It needs no block headers, because Rust passes sizes back on free.
@@ -226,8 +247,7 @@ Bytes added to a module over an allocator that never frees (`opt-level = "z"`, `
 1. **Idle processes.** One that stops dead after freeing large blocks keeps them all. Needs a background thread, which is a decision for Giles.
 2. **`medium` and `larson` at peak**: 24 MiB against yimalloc's 12, and 16 against 6.
 3. **`large`**: 1.3x yimalloc.
-4. **Free memory next to busy slabs.** When a slab is freed beside a free span the two merge, and the whole counts as just freed. So a program that keeps freeing slabs next to a large free span can keep all of it resident. The first CI run found this: a unit test's 2 MiB span was still resident after 2 s.
-5. **Large blocks freed at random** take up to 5 s to start going back.
-6. **Less code.** 49.4 KB of machine code, and 14,500 lines of source to verify. Look for whole features a Rust-only allocator can drop.
-7. **A real machine:** 8 or more cores, `perf`, and hugepages. Giving back 4 KiB pages may break up huge pages; untested here.
-8. **Miri and loom** run in CI, over the OS layer, `ralloc-tiny` and the hand-over between threads. Cover more of the core, then the first proofs. `ralloc-tiny` is about 200 lines and would be a good first target for Verus.
+4. **Large blocks freed at random** take up to 5 s to start going back.
+5. **Less code.** 50.9 KB of machine code, and 14,500 lines of source to verify. Look for whole features a Rust-only allocator can drop.
+6. **A real machine:** 8 or more cores, `perf`, and hugepages. Giving back 4 KiB pages may break up huge pages; untested here.
+7. **Miri and loom** run in CI, over the OS layer, `ralloc-tiny` and the hand-over between threads. Cover more of the core, then the first proofs. `ralloc-tiny` is about 200 lines and would be a good first target for Verus.

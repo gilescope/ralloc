@@ -53,7 +53,6 @@ These are our own benchmarks, with each allocator's default settings, on a share
 Known weak spots:
 
 - A process that stops dead after freeing large blocks keeps them, because memory goes back during calls to the allocator and there is no background thread.
-- Free memory beside slabs that keep being freed and reused can stay resident.
 - Peak memory on medium blocks is about twice yimalloc's.
 - yimalloc is about 1.3x faster on large blocks.
 

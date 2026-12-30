@@ -1356,7 +1356,9 @@ unsafe fn span_alloc_impl(
                     (*rest).purged = was_purged;
                     (*rest).partly = was_partly;
                     (*rest).free_is_zero = was_zero;
+                    Cold::of(s).store_rest(rest, slices);
                 }
+                (*s).used = 0;
                 // The FRONT of a free span: its interiors already point here.
                 span_mark(seg, s, idx, slices, slices);
                 (*s).purged = false;
@@ -1553,6 +1555,8 @@ pub unsafe fn span_grow(seg: *mut Segment, page: *mut Page, bytes: usize) -> boo
                     return false;
                 }
                 span_list_remove(seg, f);
+                let cold = Cold::of(f);
+                (*f).used = 0;
                 if old + flen > need {
                     // The remainder starts at a new slice: re-mark all of
                     // it. It has been free as long as the span it came from,
@@ -1565,6 +1569,7 @@ pub unsafe fn span_grow(seg: *mut Segment, page: *mut Page, bytes: usize) -> boo
                     (*rest).purged = f_purged;
                     (*rest).partly = f_partly;
                     (*rest).free_is_zero = zero;
+                    cold.store_rest(rest, need - old);
                 }
                 // The taken slot is an interior slice of ours now.
                 (*f).purged = false;
@@ -1678,6 +1683,8 @@ pub unsafe fn span_free_at(seg: *mut Segment, page: *mut Page, now: Option<u64>)
         // The merged span's first slot: ours, unless a left neighbour takes
         // us in.
         let mut head = page;
+        // The part of the merged span that was free before.
+        let mut cold: Option<Cold> = None;
         let right = idx + len;
         if right < (*seg).next_free_slice as usize {
             // A span starts right after ours, and a span start's own slice
@@ -1690,6 +1697,7 @@ pub unsafe fn span_free_at(seg: *mut Segment, page: *mut Page, now: Option<u64>)
             );
             if (*rslot).block_size == 0 {
                 span_list_remove(seg, rslot);
+                cold = Some(Cold::merging(rslot, len));
                 len += (*rslot).slice_count as usize;
                 merged_purged |= (*rslot).purged;
             }
@@ -1703,6 +1711,12 @@ pub unsafe fn span_free_at(seg: *mut Segment, page: *mut Page, now: Option<u64>)
             let lstart_idx = page_index(seg, lstart);
             if (*lstart).block_size == 0 {
                 span_list_remove(seg, lstart);
+                let l = Cold::merging(lstart, 0);
+                cold = Some(cold.map_or(l, |mut r| {
+                    r.from += idx - lstart_idx;
+                    r.to += idx - lstart_idx;
+                    r.or(l)
+                }));
                 len += idx - lstart_idx;
                 idx = lstart_idx;
                 head = lstart;
@@ -1782,6 +1796,10 @@ pub unsafe fn span_free_at(seg: *mut Segment, page: *mut Page, now: Option<u64>)
                     .max(1);
             }
         }
+        match cold {
+            Some(cold) => cold.store(head),
+            None => Cold::whole(head, 0, false).store(head),
+        }
         0
     }
 }
@@ -1796,6 +1814,156 @@ pub unsafe fn span_free_at(seg: *mut Segment, page: *mut Page, now: Option<u64>)
 #[inline]
 fn now_ms(now_ns: u64) -> u32 {
     (now_ns / 1_000_000) as u32
+}
+
+/// The part of a free span that has been free for longest, in slices from the
+/// span's start. A span's own stamp is that of the slab last merged into it, so
+/// a program that keeps freeing slabs beside a large free span would never let
+/// it age as a whole.
+///
+/// Purged from its end, and carved from the span's start, so that neither
+/// loses what the other did.
+#[derive(Clone, Copy)]
+struct Cold {
+    from: usize,
+    to: usize,
+    /// How many of its last slices are purged already.
+    gone: usize,
+    /// Some of those may still hold what was in them: they were reset, not
+    /// decommitted (`purge_decommits` can change at run time).
+    dirty: bool,
+    /// When it became free, as [`now_ms`]; 0 until a pass has seen it.
+    stamp: u32,
+}
+
+const _: () = assert!(
+    SLICES_PER_SEGMENT < 1 << 10,
+    "`Cold` packs a count in ten bits"
+);
+
+impl Cold {
+    /// All of a free span, which nothing has touched since its own stamp.
+    ///
+    /// # Safety
+    /// `span` is the start of a free span.
+    unsafe fn whole(span: *mut Page, gone: usize, dirty: bool) -> Self {
+        // SAFETY: per contract.
+        unsafe {
+            Self {
+                from: 0,
+                to: (*span).slice_count as usize,
+                gone,
+                dirty,
+                stamp: (*span).capacity,
+            }
+        }
+    }
+
+    /// Of a free span: kept in `used` and `heap_tag` of its first slot, which
+    /// only a live page has a use for.
+    ///
+    /// # Safety
+    /// `span` is the start of a free span.
+    unsafe fn of(span: *mut Page) -> Self {
+        // SAFETY: per contract.
+        unsafe {
+            if (*span).purged && !(*span).partly {
+                return Self::whole(span, (*span).slice_count as usize, !(*span).free_is_zero);
+            }
+            let bits = (*span).used;
+            Self {
+                from: (bits & 0x3ff) as usize,
+                to: (bits >> 10 & 0x3ff) as usize,
+                gone: (bits >> 20 & 0x3ff) as usize,
+                dirty: bits >> 30 != 0,
+                stamp: (*span).heap_tag as u32,
+            }
+        }
+    }
+
+    /// # Safety
+    /// As [`Cold::of`].
+    unsafe fn store(self, span: *mut Page) {
+        // SAFETY: per contract.
+        unsafe {
+            debug_assert!(
+                self.from <= self.to && self.to <= (*span).slice_count as usize,
+                "the cold part is not in its span"
+            );
+            debug_assert!(self.gone <= self.to - self.from);
+            (*span).used =
+                (self.from | self.to << 10 | self.gone << 20) as u32 | u32::from(self.dirty) << 30;
+            (*span).heap_tag = self.stamp as i32;
+        }
+    }
+
+    /// Slices not purged yet.
+    fn left(self) -> usize {
+        self.to - self.from - self.gone
+    }
+
+    /// What a free span brings to a merge in which it starts at `at`: its cold
+    /// part, or all of it once that is gone, so that the rest gets its turn.
+    ///
+    /// # Safety
+    /// As [`Cold::of`].
+    unsafe fn merging(span: *mut Page, at: usize) -> Self {
+        // SAFETY: per contract.
+        let mut c = unsafe { Self::of(span) };
+        if c.left() == 0 {
+            // SAFETY: per contract.
+            c = unsafe { c.widened(span) };
+        }
+        c.from += at;
+        c.to += at;
+        c
+    }
+
+    /// Grown to all of its span, keeping what is known to be gone.
+    ///
+    /// # Safety
+    /// As [`Cold::of`].
+    unsafe fn widened(self, span: *mut Page) -> Self {
+        // SAFETY: per contract.
+        unsafe {
+            if self.to == (*span).slice_count as usize {
+                Self::whole(span, self.gone, self.dirty)
+            } else {
+                Self::whole(span, 0, false)
+            }
+        }
+    }
+
+    /// Of the two neighbours in a merge, the one with more to give back.
+    fn or(self, other: Self) -> Self {
+        if (other.left(), other.to - other.from) > (self.left(), self.to - self.from) {
+            other
+        } else {
+            self
+        }
+    }
+
+    /// Store what is left for `rest`, the span that remains, already stamped,
+    /// after `taken` slices went from the start.
+    ///
+    /// # Safety
+    /// As [`Cold::of`], of `rest`.
+    unsafe fn store_rest(self, rest: *mut Page, taken: usize) {
+        // SAFETY: per contract.
+        unsafe {
+            if self.to <= taken {
+                return Self::whole(rest, 0, false).store(rest);
+            }
+            let (from, to) = (self.from.saturating_sub(taken), self.to - taken);
+            Self {
+                from,
+                to,
+                gone: self.gone.min(to - from),
+                ..self
+            }
+            .store(rest);
+        }
+    }
 }
 
 /// The `purge_delay` option as a millisecond count the wrapping age compare
@@ -1855,41 +2023,46 @@ pub unsafe fn purge_aged(seg: *mut Segment, now: u64, min_age_ms: u32) -> usize 
                 if (*s).capacity == 0 {
                     (*s).capacity = now.max(1);
                 }
-                let area = page_area(seg, page_index(seg, s));
+                let mut cold = Cold::of(s);
+                if cold.stamp == 0 {
+                    cold.stamp = now.max(1);
+                }
                 // Strictly older: stamps are whole milliseconds, and a span
                 // freed in the millisecond of the last look was freed after it.
-                // One step: `holes` counts the slices already purged, a use it
-                // has no other of in a free span.
-                let from = (*s).holes as usize;
+                let aged = |stamp| now.wrapping_sub(stamp) > min_age_ms;
+                if aged((*s).capacity) && cold.to - cold.from < len {
+                    cold = cold.widened(s);
+                }
+                // One step, from the end.
                 let step = if cfg!(windows) {
-                    len
+                    cold.left()
                 } else {
-                    PURGE_STEP.min(len - from)
+                    PURGE_STEP.min(cold.left())
                 };
                 if n == 0
-                    && now.wrapping_sub((*s).capacity) > min_age_ms
+                    && step != 0
+                    && aged(cold.stamp)
                     && os::purge(
-                        area.add(from * SEGMENT_SLICE_SIZE),
+                        page_area(seg, page_index(seg, s))
+                            .add((cold.to - cold.gone - step) * SEGMENT_SLICE_SIZE),
                         step * SEGMENT_SLICE_SIZE,
                         decommits,
                     )
                     .is_ok()
                 {
                     n = 1;
-                    if from + step < len {
-                        (*s).holes = (from + step) as u16;
-                        left = true;
-                        s = (*s).next;
-                        continue;
+                    cold.gone += step;
+                    cold.dirty |= !purge_zeroes(decommits);
+                    if cold.left() == 0 {
+                        let all = cold.gone == len;
+                        (*s).purged = true;
+                        (*s).partly = !all;
+                        (*s).free_is_zero = all && !cold.dirty;
+                        (*seg).purged_any = true;
                     }
-                    (*s).holes = 0;
-                    (*s).purged = true;
-                    (*s).partly = false;
-                    (*s).free_is_zero = purge_zeroes(decommits);
-                    (*seg).purged_any = true;
-                } else {
-                    left = true;
                 }
+                cold.store(s);
+                left |= !(*s).purged || (*s).partly;
             }
             s = (*s).next;
         }
@@ -4024,6 +4197,182 @@ mod commit_footprint_tests {
         }
     }
 
+    /// A slab that is taken and freed over and over beside a large free span
+    /// merges with it every time, and does not keep it from being given back.
+    #[test]
+    #[cfg_attr(miri, ignore)] // walks megabytes
+    fn a_busy_slab_does_not_keep_the_free_span_beside_it() {
+        if !crate::OS_PAGES || USABLE_SLICES < 64 {
+            return;
+        }
+        let _g = crate::arena::adopt_tests::lock();
+        crate::options::set(15, 10);
+        const MS: u64 = 1_000_000;
+        // SAFETY: a segment of our own exclusive arena, this thread only;
+        // every span is freed once and the segment freed empty.
+        unsafe {
+            let seg = segment_alloc(arena()).expect("segment");
+            let take = |n| {
+                let (pg, _) = span_alloc(seg, n);
+                assert!(!pg.is_null());
+                live_and_touch(pg, n, 1);
+                pg
+            };
+            // A free span on each side of the pins, so that slabs are carved
+            // from the start of one, and freed at its left or in its middle.
+            let (large, pin) = (take(40), take(1));
+            let mut now = 1_000 * MS;
+            span_free_at(seg, large, Some(now));
+            let (mut purged, mut slab) = (0, take(2));
+            for _ in 0..100 {
+                now += MS;
+                // The slab is freed and taken back within each millisecond.
+                let other = take(3);
+                span_free_at(seg, slab, Some(now));
+                slab = take(2);
+                span_free_at(seg, other, Some(now));
+                purged += purge_aged(seg, now, 10);
+            }
+            // All but what the slabs use.
+            assert!(purged >= 35, "gave back {purged} of 35 idle slices");
+            // And did not do it again and again.
+            assert!(purged <= 45, "purged {purged} slices of 40");
+            crate::options::set(15, -1);
+            span_free(seg, slab);
+            span_free(seg, pin);
+            segment_free(seg).expect("free");
+        }
+    }
+
+    /// Random takes, frees, growths and purges, against a record of when each
+    /// slice was last in use: the cold part of a free span holds nothing used
+    /// since its stamp, no live byte is ever purged, and what is said to read
+    /// as zero does.
+    #[test]
+    #[cfg_attr(miri, ignore)] // walks megabytes
+    fn the_cold_part_matches_a_model() {
+        if !crate::OS_PAGES || USABLE_SLICES < 64 {
+            return;
+        }
+        let _g = crate::arena::adopt_tests::lock();
+        const MS: u64 = 1_000_000;
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut below = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 33) as usize % n
+        };
+        crate::options::set(15, 10);
+        // SAFETY: a segment of our own exclusive arena, this thread only;
+        // every span is freed once, and only bytes of live spans, or of free
+        // ones that Linux and others keep mapped, are read.
+        unsafe {
+            let seg = segment_alloc(arena()).expect("segment");
+            let byte = |slice: usize, at: usize| {
+                page_area(seg, slice).add(at * (SEGMENT_SLICE_SIZE / 2) + 9)
+            };
+            let mut live: Vec<(*mut Page, u8)> = Vec::new();
+            // When each slice was last in use, in milliseconds.
+            let mut used = [0u32; SLICES_PER_SEGMENT];
+            let (mut now, mut looked) = (1_000 * MS, 1_000 * MS);
+            let (mut steps, mut zeroes) = (0, 0);
+            for round in 0..60_000u32 {
+                now += below(3) as u64 * MS;
+                let ms = now_ms(now);
+                let tag = (round % 251) as u8 + 1;
+                let fill = |pg: *mut Page| {
+                    let idx = page_index(seg, pg);
+                    for i in idx..idx + (*pg).slice_count as usize {
+                        byte(i, 0).write(tag);
+                        byte(i, 1).write(tag);
+                    }
+                };
+                match below(100) {
+                    0..40 => {
+                        let n = [1, 1, 1, 2, 3, 8, 12, 20][below(8)];
+                        let held: usize = live.iter().map(|l| (*l.0).slice_count as usize).sum();
+                        if held + n > 60 {
+                            continue;
+                        }
+                        let (pg, zero) = span_alloc(seg, n);
+                        if pg.is_null() {
+                            continue;
+                        }
+                        (*pg).block_size = n * SEGMENT_SLICE_SIZE;
+                        let idx = page_index(seg, pg);
+                        // Not of a fresh carve: the arena is not always new.
+                        if zero && idx + n != (*seg).next_free_slice as usize {
+                            zeroes += 1;
+                            for i in idx..idx + n {
+                                assert_eq!((*byte(i, 0), *byte(i, 1)), (0, 0), "not zero");
+                            }
+                        }
+                        fill(pg);
+                        live.push((pg, tag));
+                    }
+                    40..85 if !live.is_empty() => {
+                        let (pg, tag) = live.swap_remove(below(live.len()));
+                        let idx = page_index(seg, pg);
+                        let end = idx + (*pg).slice_count as usize;
+                        for i in idx..end {
+                            assert_eq!((*byte(i, 0), *byte(i, 1)), (tag, tag), "live bytes gone");
+                        }
+                        used[idx..end].fill(ms);
+                        // One in eight does not look at the clock.
+                        span_free_at(seg, pg, Some(if below(8) == 0 { 0 } else { now }));
+                    }
+                    85..89 if !live.is_empty() => {
+                        let k = below(live.len());
+                        let pg = live[k].0;
+                        let old = (*pg).slice_count as usize;
+                        if span_grow(seg, pg, (old + 1 + below(4)) * SEGMENT_SLICE_SIZE) {
+                            fill(pg);
+                            live[k].1 = tag;
+                        }
+                    }
+                    89..91 => crate::options::set(5, below(8).min(1) as i64),
+                    _ => {
+                        let age = now_ms(now - looked);
+                        while purge_aged(seg, now, age) != 0 {
+                            steps += 1;
+                            if below(3) == 0 {
+                                break;
+                            }
+                        }
+                        looked = now;
+                    }
+                }
+                let mut f = (*seg).free_spans;
+                while !f.is_null() {
+                    let (idx, len) = (page_index(seg, f), (*f).slice_count as usize);
+                    let cold = Cold::of(f);
+                    assert!(cold.from <= cold.to && cold.to <= len && cold.gone <= cold.to);
+                    let last = used[idx + cold.from..idx + cold.to].iter().max();
+                    assert!(
+                        cold.stamp == 0 || last.is_none_or(|&t| t <= cold.stamp),
+                        "round {round}: in use at {last:?}, after {}",
+                        cold.stamp
+                    );
+                    if !cold.dirty && purge_zeroes(true) {
+                        for i in idx + cold.to - cold.gone..idx + cold.to {
+                            assert_eq!((*byte(i, 0), *byte(i, 1)), (0, 0), "slice {i} not gone");
+                        }
+                    }
+                    f = (*f).next;
+                }
+            }
+            crate::options::set(5, 1);
+            crate::options::set(15, -1);
+            eprintln!("{steps} steps, {zeroes} zero spans, {} live", live.len());
+            assert!(steps > 1_000 && zeroes > 100, "the model did too little");
+            for (pg, _) in live {
+                span_free(seg, pg);
+            }
+            segment_free(seg).expect("free");
+        }
+    }
+
     /// The heap's look (`purge_aged`) takes a span that is only partly
     /// backed, as the scheduled purge does, and spares a span younger than
     /// the age it is asked for.
@@ -4062,7 +4411,10 @@ mod commit_footprint_tests {
                 "a candidate is left and the deadline is gone"
             );
             let steps = (0..).take_while(|_| purge_aged(seg, now, 1) != 0).count();
-            assert_eq!(steps, 40, "a partly backed span goes a slice at a time");
+            assert_eq!(
+                steps, MEDIUM_PAGE_SLICES,
+                "a slice at a time, and only those that were used again"
+            );
             assert!((*v).purged && !(*v).partly);
             assert_eq!(
                 (*seg).purge_expire,
@@ -4496,8 +4848,7 @@ mod commit_footprint_tests {
     /// as it works, a step at a time.
     ///
     /// The other work has a shorter free span to live in, which best fit
-    /// prefers. A slab freed next to the large one would merge with it, and
-    /// start its wait over (docs/CLIMB.md, "Next").
+    /// prefers, so that the large one stays as it is.
     #[test]
     #[cfg_attr(miri, ignore)] // megabytes of writes, and sleeps
     fn a_heap_purges_what_it_has_seen_free_for_a_delay() {
